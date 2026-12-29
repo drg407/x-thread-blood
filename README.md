@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" width="1280" alt="Crimson stream of code flowing through a terminal window">
+  <img src="assets/banner.jpg" width="1280" alt="Crimson stream of code flowing through a terminal window">
 </p>
 
 # x-thread-blood
