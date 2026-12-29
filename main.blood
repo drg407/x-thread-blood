@@ -515,6 +515,14 @@ fn is_arr(c: std.json.Cursor) -> bool {
     kind_of(c) is .Some(.Array)
 }
 
+fn is_str(c: std.json.Cursor) -> bool {
+    kind_of(c) is .Some(.Str)
+}
+
+fn is_num(c: std.json.Cursor) -> bool {
+    kind_of(c) is .Some(.Number)
+}
+
 fn get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
 }
@@ -1258,13 +1266,27 @@ fn detail_variables(focal_id: str) -> str {
 
 // --- article body ------------------------------------------------------------
 
+// Entity keys are numbers in X content_state payloads ("key": 0), not
+// strings. Accept either, matching the Python original's str(...) coercion.
+fn key_str(obj: std.json.Cursor) -> Option<str> {
+    let v = get_field(obj, "key")?
+    if is_str(v) {
+        str_field(obj, "key")
+    } else if is_num(v) {
+        let n = try { v.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        .Some(std.text.show(n))
+    } else {
+        .None
+    }
+}
+
 fn entity_markdown(em: std.json.Cursor, key: str) -> Option<str> {
     if is_arr(em) {
         let it = em
         loop {
             let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
             let .Some(entry) = nxt else { break }
-            if str_field(entry, "key") is .Some(k) && k == key {
+            if key_str(entry) is .Some(k) && k == key {
                 if get_field(entry, "value") is .Some(val) {
                     return obj_field(val, "data").and_then({ move d => str_field(d, "markdown") })
                 }
@@ -1310,7 +1332,7 @@ fn article_body(article: std.json.Cursor) -> Option<str> {
                 loop {
                     let nxt2 = try { ri.next_elem()? } catch { std.json.Bad { .. } => .None }
                     let .Some(rng) = nxt2 else { break }
-                    if str_field(rng, "key") is .Some(key) {
+                    if key_str(rng) is .Some(key) {
                         if em_opt is .Some(em) {
                             if entity_markdown(em, key) is .Some(md) {
                                 if !md.trim().is_empty() {
@@ -2576,4 +2598,12 @@ test "render marks media-only posts" {
     posts.push(p)
     let t = Thread { start_id: "123", posts: posts, ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
     assert render(t).contains("media-only post (video/GIF not supported)")
+}
+
+test "article_body splices code entities with numeric keys" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"content_state\":{\"blocks\":[{\"type\":\"unstyled\",\"text\":\"intro\"},{\"type\":\"atomic\",\"text\":\"\",\"entity_ranges\":[{\"key\":0,\"offset\":0,\"length\":1}]}],\"entity_map\":[{\"key\":0,\"value\":{\"type\":\"code\",\"mutability\":\"IMMUTABLE\",\"data\":{\"markdown\":\"```shell\\n/run-skill-generator\\n```\"}}}]}}").view_of())
+    let body = article_body(c).unwrap_or("")
+    assert body.contains("intro")
+    assert body.contains("```shell")
+    assert body.contains("/run-skill-generator")
 }
