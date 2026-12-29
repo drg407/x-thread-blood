@@ -12,11 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood v0.0.26
         run: |
-          curl -sL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          curl -sL -o /tmp/blood-0.0.26-linux-x86_64.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
           curl -sL -o /tmp/SHA256SUMS.txt https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
           (cd /tmp && grep 'linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c -)
           mkdir -p "$HOME/blood"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/blood"
+          tar -xzf /tmp/blood-0.0.26-linux-x86_64.tar.gz -C "$HOME/blood"
           echo "$HOME/blood" >> "$GITHUB_PATH"
           "$HOME/blood/blood" --version
       - name: blood check
