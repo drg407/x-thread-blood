@@ -1,0 +1,2407 @@
+namespace x_thread_blood
+
+// Blood port of nyanshiba/muse-tan's x_thread.py (MIT, pinned 5261995).
+// Unauthenticated X Web GraphQL (guest token + TweetResultByRestId /
+// TweetDetail / ArticleByTweetId), no browser, no account, no API key.
+// Review fixes vs the Python original: thread author anchored to the
+// start post (not the oldest ancestor); closure promotes author posts
+// whose parent is in reply_map too; quote parsing is depth-bounded;
+// errors are classified by type, not by a direct-mode flag; no debug
+// file writes. Deferred from v1: --media downloads, --direct-network
+// (DoH), and queryId auto-refresh (embedded IDs, fail clearly on 404/422).
+
+const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+const BEARER: str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+const QID_RID: str = "crh53lQpIWmyLnuFHbQZBA"
+const QID_DETAIL: str = "iWMJEy_rWIJ0kgAUcIY2Og"
+const QID_ARTICLE: str = "cdlQRFp3jA0rkHZOQqZM7Q"
+const PARENT_CAP: u64 = 500
+const DETAIL_CALL_CAP: u64 = 16
+const ARTICLE_CALL_CAP: u64 = 8
+const QUOTE_REFETCH_CAP: u64 = 30
+const QUOTE_DEPTH_CAP: u64 = 4
+const MAX_BODY: u64 = 16 * 1024 * 1024
+
+fn rid_flags() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider")
+    v.push("__relay_internal__pv__replydownvoteenabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider")
+    v.push("__relay_internal__pv__brandpartnerlabelenabledrelayprovider")
+    v.push("__relay_internal__pv__brandpartnerreviewenabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider")
+    v.push("__relay_internal__pv__composerv2enabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider")
+    v.push("__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider")
+    v
+}
+
+// --- types ------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Link {
+    tco: str,
+    url: str,
+}
+
+@derive(std.Eq)
+pub struct Media {
+    url: str,
+    width: Option<u64>,
+    height: Option<u64>,
+}
+
+@derive(std.Eq)
+pub struct ArticleInfo {
+    id: Option<str>,
+    title: str,
+    preview: Option<str>,
+    text: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct Quote {
+    id: str,
+    author: str,
+    text: str,
+    full_text: Option<str>,
+    links: Vec<Link>,
+    media: Vec<Media>,
+    favorite_count: Option<u64>,
+    unavailable: Option<str>,
+    visibility: Option<str>,
+    empty_body: bool,
+    is_note: bool,
+    article: Option<ArticleInfo>,
+    quote_of: str,
+}
+
+@derive(std.Eq)
+pub struct Post {
+    id: str,
+    author: str,
+    created_at: Option<str>,
+    favorite_count: Option<u64>,
+    reply_count: Option<u64>,
+    text: str,
+    full_text: Option<str>,
+    is_note: bool,
+    is_article: bool,
+    article_title: Option<str>,
+    article_preview: Option<str>,
+    parent: Option<str>,
+    links: Vec<Link>,
+    media: Vec<Media>,
+    quotes: Vec<Quote>,
+    visibility: Option<str>,
+    empty_body: bool,
+    media_unsupported: bool,
+    article: Option<ArticleInfo>,
+}
+
+@derive(std.Eq)
+pub struct Failure {
+    kind: str,
+    detail: Option<str>,
+    status: Option<u64>,
+    id: Option<str>,
+}
+
+pub enum Parsed {
+    Tweet(Post),
+    Unavailable(Failure),
+}
+
+pub struct Thread {
+    start_id: str,
+    posts: Vec<Post>,
+    ancestors: Vec<Post>,
+    replies: Vec<Post>,
+    quoted: Vec<Quote>,
+    excluded: u64,
+    incomplete: Vec<str>,
+    uncompleted_longform: u64,
+}
+
+@derive(std.Eq)
+pub struct Client {
+    token: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct Resp {
+    status: u64,
+    body: Vec<u8>,
+}
+
+fn failure(kind: str) -> Failure {
+    Failure { kind: kind.clone(), detail: .None, status: .None, id: .None }
+}
+
+fn failure_detail(kind: str, detail: str) -> Failure {
+    Failure { kind: kind.clone(), detail: .Some(detail.clone()), status: .None, id: .None }
+}
+
+fn failure_status(kind: str, status: u64) -> Failure {
+    Failure { kind: kind.clone(), detail: .None, status: .Some(status), id: .None }
+}
+
+// --- pure helpers -----------------------------------------------------------
+
+pub fn valid_id(v: Option<str>) -> Option<str> {
+    let s = v?
+    if s.is_empty() {
+        return .None
+    }
+    for c in s.chars() {
+        if c < 48 || c > 57 {
+            return .None
+        }
+    }
+    .Some(s.clone())
+}
+
+pub fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for c in s.chars() {
+        if c < 48 || c > 57 {
+            return false
+        }
+    }
+    true
+}
+
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn pct_encode(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(s) {
+        let unreserved = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+            || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95 || byte == 46 || byte == 126
+        if unreserved {
+            b.push_byte(byte)
+        } else {
+            let hex: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+            b.push_str("%")
+            b.push_str(hex[(byte / 16).to_u64()])
+            b.push_str(hex[(byte % 16).to_u64()])
+        }
+    }
+    bytes_to_str(b)
+}
+
+pub fn decode_entities(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let chars: Vec<u32> = {
+        let v = Vec.new()
+        for c in text.chars() {
+            let cp: u32 = c
+            v.push(cp)
+        }
+        v
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == 38 { // &
+            let j: u64 = i + 1
+            while j < chars.len() && chars[j] != 59 && j - i <= 10 { // ;
+                j += 1
+            }
+            if j < chars.len() && chars[j] == 59 {
+                let ent: str = chars_slice_str(chars, i + 1, j)
+                let decoded: Option<u32> = match ent {
+                    "amp" => .Some(38),
+                    "lt" => .Some(60),
+                    "gt" => .Some(62),
+                    "quot" => .Some(34),
+                    "apos" => .Some(39),
+                    _ => decode_numeric(ent),
+                }
+                if decoded is .Some(cp) {
+                    push_utf8(mut out, cp)
+                    i = j + 1
+                    continue
+                }
+            }
+            push_utf8(mut out, chars[i])
+            i += 1
+        } else {
+            push_utf8(mut out, chars[i])
+            i += 1
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn decode_numeric(ent: str) -> Option<u32> {
+    if ent.starts_with("#x") || ent.starts_with("#X") {
+        let hex_part = ent[2..].trim()
+        let v: u32 = 0
+        for c in hex_part.chars() {
+            let d: u32 = if c >= 48 && c <= 57 { let x: u32 = c; x - 48 } else if c >= 97 && c <= 102 { let x: u32 = c; x - 87 } else if c >= 65 && c <= 70 { let x: u32 = c; x - 55 } else { return .None }
+            v = v * 16 + d
+        }
+        .Some(v)
+    } else if ent.starts_with("#") {
+        let v: u32 = 0
+        for c in ent[1..].trim().chars() {
+            if c < 48 || c > 57 {
+                return .None
+            }
+            let d: u32 = c
+            v = v * 10 + (d - 48)
+        }
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+pub fn push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((0x80 | (cp & 63)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((0x80 | (cp & 63)).to_u8())
+    }
+}
+
+fn chars_slice_str(chars: [u32], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = start
+    while i < end && i < chars.len() {
+        push_utf8(mut b, chars[i])
+        i += 1
+    }
+    bytes_to_str(b)
+}
+
+pub fn code_point_slice(text: str, start: u64, end: u64) -> str {
+    let chars: Vec<u32> = Vec.new()
+    for c in text.chars() {
+        let cp: u32 = c
+        chars.push(cp)
+    }
+    if start >= chars.len() {
+        return ""
+    }
+    chars_slice_str(chars, start, if end < chars.len() { end } else { chars.len() })
+}
+
+pub fn flat(text: str) -> str {
+    text.replace("\n", " ")
+}
+
+pub fn expand_links(text: str, links: Vec<Link>) -> str {
+    if links.is_empty() {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let rest = text
+    loop {
+        let pos = try { rest.find("https://t.co/")? } catch { std.NotFound { .. } => {
+            out.push_str(rest)
+            break
+        } }
+        out.push_str(rest[..pos])
+        let matched: Option<Link> = .None
+        let best: u64 = 0
+        for l in links {
+            if rest[pos..].starts_with(l.tco) && l.tco.len() > best {
+                best = l.tco.len()
+                matched = .Some(l.clone())
+            }
+        }
+        if matched is .Some(l) {
+            out.push_str(l.url)
+            rest = rest[pos + best..]
+        } else {
+            out.push_str("https://t.co/")
+            rest = rest[pos + 13..]
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn civil_from_days(z_in: i64) -> (i64, u64, u64) {
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = z_in + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn pad2(n: u64) -> str { if n < 10 { "0${n}" } else { std.text.show(n) } }
+pub fn pad3(n: i64) -> str { if n < 10 { "00${n}" } else if n < 100 { "0${n}" } else { std.text.show(n) } }
+pub fn pad4(n: i64) -> str { if n < 10 { "000${n}" } else if n < 100 { "00${n}" } else if n < 1000 { "0${n}" } else { std.text.show(n) } }
+
+pub fn format_created_at(ms: i64) -> str {
+    let sec = ms / 1000
+    let rem = ms % 1000
+    let days = sec / 86400
+    let tod = sec % 86400
+    let (y, mo, d) = civil_from_days(days)
+    "${pad4(y)}-${pad2(mo)}-${pad2(d)}T${pad2((tod / 3600).to_u64())}:${pad2(((tod / 60) % 60).to_u64())}:${pad2((tod % 60).to_u64())}.${pad3(rem)}Z"
+}
+
+// --- URL target parsing (full-URL validation, ASCII digits only) -----------
+
+pub fn status_target(url: str) -> Option<(str, str)> {
+    let trimmed = url.trim()
+    if all_digits(trimmed) && trimmed.len() >= 5 && trimmed.len() <= 25 {
+        return .Some(("", trimmed.clone()))
+    }
+    if parse_status_path(trimmed) is .Some((author, id)) {        return .Some((author, id))
+    }
+    // mirror hosts: /{author}/status/{id}
+    if split_host_path(trimmed) is .Some((host, path)) {        if host == "fxtwitter.com" || host == "vxtwitter.com" || host == "api.fxtwitter.com" || host == "api.vxtwitter.com" {
+            if parse_status_path_host(path) is .Some((author, id)) {                return .Some((author, id))
+            }
+        }
+        if host == "publish.twitter.com" {
+            if query_param(trimmed, "url") is .Some(inner) {                if parse_status_path(inner) is .Some((author, id)) {                    return .Some((author, id))
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn opt_or<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => b.clone(),
+    }
+}
+
+fn strip_prefix(s: str, pre: str) -> Option<str> {
+    if s.starts_with(pre) {
+        .Some(s[pre.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+fn split_host_path(url: str) -> Option<(str, str)> {
+    let rest = if url.starts_with("https://") {
+        url[8..]
+    } else if url.starts_with("http://") {
+        url[7..]
+    } else {
+        return .None
+    }
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => return .None }
+    let host = rest[..slash]
+    if host.is_empty() {
+        return .None
+    }
+    .Some((host.clone(), rest[slash..].clone()))
+}
+
+fn parse_status_path(url: str) -> Option<(str, str)> {
+    let (host, path) = match split_host_path(url) {
+        .Some(hp) => hp,
+        .None => return .None,
+    }
+    let bare = opt_or(strip_prefix(host, "www."), opt_or(strip_prefix(host, "mobile."), opt_or(strip_prefix(host, "m."), .Some(host.clone())))).unwrap_or(host.clone())
+    if bare != "x.com" && bare != "twitter.com" {
+        return .None
+    }
+    parse_status_path_host(path)
+}
+
+fn parse_status_path_host(path: str) -> Option<(str, str)> {
+    let p = path.split("?")[0]
+    let parts: Vec<str> = Vec.new()
+    for part in p.split("/") {
+        parts.push(part.clone())
+    }
+    if parts.len() != 4 || !parts[0].is_empty() || parts[2] != "status" && parts[2] != "statuses" {
+        return .None
+    }
+    if parts[1].is_empty() || !all_digits(parts[3]) {
+        return .None
+    }
+    .Some((parts[1].clone(), parts[3].clone()))
+}
+
+fn query_param(url: str, name: str) -> Option<str> {
+    let q: Vec<str> = Vec.new()
+    for part in url.split("?") {
+        q.push(part.clone())
+    }
+    if q.len() < 2 {
+        return .None
+    }
+    for pair in q[1].split("&") {
+        let kv: Vec<str> = Vec.new()
+        for part in pair.split("=") {
+            kv.push(part.clone())
+        }
+        if kv.len() >= 2 && kv[0] == name {
+            return .Some(pct_decode(kv[1]))
+        }
+    }
+    .None
+}
+
+fn pct_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 37 && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi.is_some() && lo.is_some() {
+                out.push_byte((hi.unwrap_or(0).to_u64() * 16 + lo.unwrap_or(0).to_u64()).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    bytes_to_str(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else {
+        .None
+    }
+}
+
+// --- JSON cursor helpers -----------------------------------------------------
+
+fn kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try { .Some(c.kind()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn is_obj(c: std.json.Cursor) -> bool {
+    kind_of(c) is .Some(.Object)
+}
+
+fn is_arr(c: std.json.Cursor) -> bool {
+    kind_of(c) is .Some(.Array)
+}
+
+fn get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn obj_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let v = get_field(c, key)?
+    if is_obj(v) { .Some(v) } else { .None }
+}
+
+fn arr_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let v = get_field(c, key)?
+    if is_arr(v) { .Some(v) } else { .None }
+}
+
+fn str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let v = get_field(c, key)?
+    try { .Some(v.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn u64_field(c: std.json.Cursor, key: str) -> Option<u64> {
+    let v = get_field(c, key)?
+    try { .Some(v.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn i64_field(c: std.json.Cursor, key: str) -> Option<i64> {
+    let v = get_field(c, key)?
+    try { .Some(v.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn str_or_none(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn u64_or_none(c: std.json.Cursor) -> Option<u64> {
+    try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn i64_or_none(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn elem(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+
+// --- payload shaping ---------------------------------------------------------
+
+fn unavailable_map(reason: Option<str>) -> (str, str) {
+    match reason {
+        .Some("Protected") => ("protected".clone(), "protected account".clone()),
+        .Some("Suspended") => ("suspended".clone(), "suspended account".clone()),
+        .Some("NsfwLoggedOut") => ("sensitive".clone(), "sensitive content (login required)".clone()),
+        .Some("NsfwViewerHasNoStatedAge") => ("sensitive".clone(), "sensitive content (age restricted)".clone()),
+        .Some("NsfwViewerIsUnderage") => ("sensitive".clone(), "sensitive content (age restricted)".clone()),
+        .Some("Blocked") => ("blocked".clone(), "blocked".clone()),
+        .Some("Bounced") => ("rules_violation".clone(), "rules violation".clone()),
+        .Some("BounceDeleted") => ("rules_violation".clone(), "rules violation".clone()),
+        .Some("ExclusiveTweet") => ("subscribers_only".clone(), "subscribers only".clone()),
+        .Some("PremiumTweet") => ("subscribers_only".clone(), "subscribers only".clone()),
+        .Some(r) => ("reason_unknown".clone(), r.clone()),
+        .None => ("reason_unknown".clone(), "reason unknown".clone()),
+    }
+}
+
+fn tombstone_failure(obj: std.json.Cursor) -> Failure {
+    let tomb = obj_field(obj, "tombstone")
+    let raw = opt_or(tomb.and_then({ move t => obj_field(t, "text") }).and_then({ move x => str_field(x, "text") }), tomb.and_then({ move t => obj_field(t, "blurredMediaTombstone") }).and_then({ move x => obj_field(x, "text") }).and_then({ move y => str_field(y, "text") }))
+    if raw is .Some(text) {        let decoded = decode_entities(text)
+        if std.text.lower(decoded).contains("age-restricted") {
+            return failure_detail("sensitive", "sensitive content (age restricted)")
+        }
+        return failure_detail("tombstone", code_point_slice(decoded, 0, 160))
+    }
+    failure_detail("reason_unknown", "reason unknown")
+}
+
+fn interstitial_reason(inter: std.json.Cursor) -> str {
+    if str_field(inter, "display_type") is .Some(d) {        return "visibility restricted (${d})"
+    }
+    if obj_field(inter, "text").and_then({ move x => str_field(x, "text") }) is .Some(t) {        return decode_entities(t)
+    }
+    if obj_field(inter, "notice").and_then({ move x => str_field(x, "text") }) is .Some(t) {        return decode_entities(t)
+    }
+    "visibility restricted"
+}
+
+fn screen_name(obj: std.json.Cursor) -> str {
+    let user = obj_field(obj, "core").and_then({ move c => obj_field(c, "user_results") }).and_then({ move u => obj_field(u, "result") })
+    opt_or(user.and_then({ move u => obj_field(u, "core") }).and_then({ move c => str_field(c, "screen_name") }), user.and_then({ move u => obj_field(u, "legacy") }).and_then({ move l => str_field(l, "screen_name") })).unwrap_or("")
+}
+
+fn add_link(move links: Vec<Link>, tco: Option<str>, url: Option<str>) -> Vec<Link> {
+    let (t, u) = match (tco, url) {
+        (.Some(a), .Some(b)) => (a.clone(), b.clone()),
+        _ => return links,
+    }
+    if !t.starts_with("https://t.co/") || u.is_empty() {
+        return links
+    }
+    for l in links {
+        if l.tco == t {
+            return links
+        }
+    }
+    links.push(Link { tco: t, url: u })
+    links
+}
+
+fn links_of(obj: std.json.Cursor) -> Vec<Link> {
+    let links: Vec<Link> = Vec.new()
+    if arr_field(obj, "url_entities") is .Some(arr) {        let it = arr
+        loop {
+            let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(u) = nxt else { break }
+            links = add_link(move links, str_field(u, "url"), str_field(u, "expanded_url"))
+        }
+    }
+    let note = obj_field(obj, "note_tweet").and_then({ move n => obj_field(n, "note_tweet_results") }).and_then({ move r => obj_field(r, "result") })
+    if note is .Some(note) {        if obj_field(note, "entity_set") is .Some(es) {            if arr_field(es, "urls") is .Some(arr) {                let it = arr
+                loop {
+                    let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(u) = nxt else { break }
+                    links = add_link(move links, str_field(u, "url"), str_field(u, "expanded_url"))
+                }
+            }
+            if arr_field(es, "media") is .Some(arr) {                let it = arr
+                loop {
+                    let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(m) = nxt else { break }
+                    links = add_link(move links, str_field(m, "url"), opt_or(str_field(m, "expanded_url"), str_field(m, "media_url_https")))
+                }
+            }
+        }
+    }
+    let legacy_entities = obj_field(obj, "legacy").and_then({ move l => obj_field(l, "entities") })
+    if legacy_entities is .Some(le) {        if arr_field(le, "urls") is .Some(arr) {            let it = arr
+            loop {
+                let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(u) = nxt else { break }
+                links = add_link(move links, str_field(u, "url"), str_field(u, "expanded_url"))
+            }
+        }
+    }
+    links
+}
+
+fn media_of(obj: std.json.Cursor, index_texts: [str], move links: Vec<Link>) -> (Vec<Media>, Vec<Link>, bool) {
+    let out: Vec<Media> = Vec.new()
+    let saw_media: bool = false
+    let arr = match arr_field(obj, "media_entities2") {
+        .Some(a) => a,
+        .None => return (out, links, saw_media),
+    }
+    let it = arr
+    loop {
+        let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(m) = nxt else { break }
+        saw_media = true
+        let media_url = str_field(m, "media_url_https")
+        let expanded = str_field(m, "expanded_url")
+        let url = opt_or(expanded, media_url)
+        if url.is_none() {
+            continue
+        }
+        let tco = str_field(m, "url")
+        if tco.is_none() {
+            if arr_field(m, "indices") is .Some(indices) {
+                let start = elem(indices, 0).and_then({ move x => u64_or_none(x) })
+                let end = elem(indices, 1).and_then({ move x => u64_or_none(x) })
+                if start is .Some(s) && end is .Some(e) && e > s {
+                    for text in index_texts {
+                        let sliced = code_point_slice(text, s, e)
+                        if is_tco(sliced) {
+                            tco = .Some(sliced)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if tco is .Some(tt) && url is .Some(uu) {
+            links = add_link(move links, .Some(tt), .Some(uu))
+        }
+        if str_field(m, "type") != .Some("photo") || media_url.is_none() {
+            continue
+        }
+        let info = obj_field(m, "original_info")
+        out.push(Media { url: media_url.unwrap_or(""), width: info.and_then({ move x => u64_field(x, "width") }), height: info.and_then({ move x => u64_field(x, "height") }) })
+    }
+    (out, links, saw_media)
+}
+
+fn is_tco(s: str) -> bool {
+    if !s.starts_with("https://t.co/") {
+        return false
+    }
+    let rest = s[13..]
+    if rest.is_empty() {
+        return false
+    }
+    for c in rest.chars() {
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn article_info(obj: std.json.Cursor) -> Option<ArticleInfo> {
+    let art = match obj_field(obj, "article").and_then({ move a => obj_field(a, "article_results") }).and_then({ move r => obj_field(r, "result") }) {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let id = opt_or(valid_id(str_field(art, "rest_id")), obj_field(obj, "article").and_then({ move a => obj_field(a, "article_results") }).and_then({ move r => valid_id(str_field(r, "id")) }))
+    let info = ArticleInfo {
+        id: id,
+        title: str_field(art, "title").unwrap_or(""),
+        preview: str_field(art, "preview_text"),
+        text: str_field(art, "plain_text"),
+    }
+    if info.id.is_none() && info.title.is_empty() && info.preview.is_none() && info.text.is_none() {
+        return .None
+    }
+    .Some(info)
+}
+
+fn quote_of(obj: std.json.Cursor, depth: u64) -> Option<Quote> {
+    if depth > QUOTE_DEPTH_CAP {
+        return .None
+    }
+    let wrap = match obj_field(obj, "quoted_tweet_results") {
+        .Some(w) => w,
+        .None => return .None,
+    }
+    let wrapper_id = valid_id(str_field(wrap, "rest_id"))
+    let res = match get_field(wrap, "result") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if !is_obj(res) {
+        if wrapper_id is .Some(wid) {            return .Some(Quote {
+                id: wid, author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(),
+                favorite_count: .None, unavailable: .Some("reason unknown"), visibility: .None,
+                empty_body: true, is_note: false, article: .None, quote_of: "",
+            })
+        }
+        return .None
+    }
+    let parsed = parse_result(res, wrapper_id, depth)
+    match parsed {
+        .Tweet(p) => {
+            let q = Quote {
+                id: p.id, author: p.author, text: p.text, full_text: p.full_text,
+                links: p.links, media: p.media, favorite_count: p.favorite_count,
+                unavailable: .None, visibility: p.visibility, empty_body: p.empty_body,
+                is_note: p.is_note, article: p.article, quote_of: "",
+            }
+            .Some(q)
+        }
+        .Unavailable(f) => {
+            let qid = opt_or(f.id, wrapper_id)
+            if qid.is_none() {
+                return .None
+            }
+            .Some(Quote {
+                id: qid.unwrap_or(""), author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(),
+                favorite_count: .None, unavailable: .Some(f.detail.unwrap_or("reason unknown")), visibility: .None,
+                empty_body: true, is_note: false, article: .None, quote_of: "",
+            })
+        }
+    }
+}
+
+fn created_at(details: std.json.Cursor) -> Option<str> {
+    let ms = match i64_field(details, "created_at_ms") {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    .Some(format_created_at(ms))
+}
+
+fn tweet_from_obj(obj: std.json.Cursor, id_hint: Option<str>, visibility: Option<str>, depth: u64) -> Post {
+    let details_opt = obj_field(obj, "details")
+    let note = obj_field(obj, "note_tweet").and_then({ move n => obj_field(n, "note_tweet_results") }).and_then({ move r => obj_field(r, "result") })
+    let raw_note = note.and_then({ move n => str_field(n, "text") })
+    let full_text = raw_note.clone().map({ move t => decode_entities(t) })
+    let raw_text = opt_or(details_opt.and_then({ move d => str_field(d, "full_text") }), obj_field(obj, "legacy").and_then({ move l => str_field(l, "full_text") })).unwrap_or("")
+    let text = decode_entities(raw_text)
+    let index_texts: Vec<str> = Vec.new()
+    if raw_note is .Some(t) {        index_texts.push(t)
+    }
+    if !raw_text.is_empty() {
+        index_texts.push(raw_text)
+    }
+    let links = links_of(obj)
+    let (media, links2, saw_media) = media_of(obj, index_texts, move links)
+    links = links2
+    let counts = obj_field(obj, "counts")
+    let legacy = obj_field(obj, "legacy")
+    let favorite_count = opt_or(counts.and_then({ move c => u64_field(c, "favorite_count") }), legacy.and_then({ move l => u64_field(l, "favorite_count") }))
+    let reply_count = opt_or(counts.and_then({ move c => u64_field(c, "reply_count") }), legacy.and_then({ move l => u64_field(l, "reply_count") }))
+    let media_unsupported = saw_media && media.is_empty()
+    let article = article_info(obj)
+    let quote = quote_of(obj, depth + 1)
+    let parent = opt_or(obj_field(obj, "reply_to_results").and_then({ move r => valid_id(str_field(r, "rest_id")) }), obj_field(obj, "legacy").and_then({ move l => valid_id(str_field(l, "in_reply_to_status_id_str")) }))
+    let quotes: Vec<Quote> = match quote {
+        .Some(q) => {
+            let v: Vec<Quote> = Vec.new()
+            v.push(q)
+            v
+        }
+        .None => Vec.new(),
+    }
+    Post {
+        id: opt_or(valid_id(str_field(obj, "rest_id")), valid_id(id_hint)).unwrap_or(""),
+        author: screen_name(obj),
+        created_at: details_opt.and_then({ move d => created_at(d) }),
+        favorite_count: favorite_count,
+        reply_count: reply_count,
+        text: text,
+        full_text: full_text,
+        is_note: full_text.is_some(),
+        is_article: article.is_some(),
+        article_title: article.clone().map({ move a => a.title }),
+        article_preview: article.clone().and_then({ move a => a.preview }),
+        parent: parent,
+        links: links,
+        media: media,
+        quotes: quotes,
+        visibility: visibility.clone(),
+        empty_body: text.is_empty() && full_text.is_none() && media.is_empty() && article.is_none() && !media_unsupported,
+        media_unsupported: media_unsupported,
+        article: article,
+    }
+}
+
+fn unwrap_tweet(obj: std.json.Cursor) -> (std.json.Cursor, Option<str>) {
+    let cur = obj
+    let visibility: Option<str> = .None
+    let guard: u64 = 0
+    while guard < 6 {
+        let tn = str_field(cur, "__typename")
+        if tn == .Some("TweetWithVisibilityResults") || tn == .Some("TweetPreviewDisplay") {
+            let inter = opt_or(obj_field(cur, "tweet_interstitial"), obj_field(cur, "contextualTweetInterstitial"))
+            if inter is .Some(i) {                if visibility.is_none() {
+                    visibility = .Some(interstitial_reason(i))
+                }
+            }
+            let nxt = match get_field(cur, "tweet") {
+                .Some(n) => n,
+                .None => break,
+            }
+            if !is_obj(nxt) {
+                break
+            }
+            cur = nxt
+            guard += 1
+            continue
+        }
+        break
+    }
+    (cur, visibility.clone())
+}
+
+pub fn parse_result(result: std.json.Cursor, id_hint: Option<str>, depth: u64) -> Parsed {
+    if !is_obj(result) {
+        let f = failure_detail("reason_unknown", "reason unknown")
+        f.id = valid_id(id_hint)
+        return .Unavailable(f)
+    }
+    let (obj, visibility) = unwrap_tweet(result)
+    let typename = str_field(obj, "__typename")
+    if typename == .Some("TweetUnavailable") {
+        let (kind, detail) = unavailable_map(str_field(obj, "unavailable_reason"))
+        let f = failure_detail(kind, detail)
+        f.id = opt_or(valid_id(str_field(obj, "rest_id")), valid_id(id_hint)) 
+        return .Unavailable(f)
+    }
+    if typename == .Some("TweetTombstone") {
+        let f = tombstone_failure(obj)
+        f.id = opt_or(valid_id(str_field(obj, "rest_id")), valid_id(id_hint)) 
+        return .Unavailable(f)
+    }
+    if typename is .Some(tn) {        if tn != "Tweet" && obj_field(obj, "details").is_none() && obj_field(obj, "core").is_none() && obj_field(obj, "legacy").is_none() {
+            let f = failure_detail("reason_unknown", "reason unknown")
+            f.id = opt_or(valid_id(str_field(obj, "rest_id")), valid_id(id_hint)) 
+            return .Unavailable(f)
+        }
+    }
+    .Tweet(tweet_from_obj(obj, id_hint, visibility, depth))
+}
+
+fn parse_rid(data: std.json.Cursor, id_hint: Option<str>) -> Parsed {
+    let container = obj_field(data, "data").and_then({ move d => obj_field(d, "tweet_result_by_rest_id") })
+    let container = match container {
+        .Some(c) => c,
+        .None => {
+            let f = failure_detail("reason_unknown", "reason unknown")
+            f.id = valid_id(id_hint)
+            return .Unavailable(f)
+        }
+    }
+    let pid = opt_or(valid_id(str_field(container, "rest_id")), valid_id(id_hint))
+    let res = match get_field(container, "result") {
+        .Some(r) => r,
+        .None => {
+            let f = failure_detail("reason_unknown", "reason unknown")
+            f.id = pid
+            return .Unavailable(f)
+        }
+    }
+    if !is_obj(res) {
+        let f = failure_detail("reason_unknown", "reason unknown")
+        f.id = pid
+        return .Unavailable(f)
+    }
+    parse_result(res, pid, 0)
+}
+
+fn id_hint_from_entry(entry_id: Option<str>) -> Option<str> {
+    let s = match entry_id {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    // Fast path: tweet-<digits>.
+    let pos = try { Option<u64>.Some(s.find("tweet-")?) } catch { std.NotFound { .. } => Option<u64>.None }
+    if pos is .Some(p) {
+        let tail = s[p + 6..]
+        let mut_len: u64 = 0
+        for c in tail.chars() {
+            if c >= 48 && c <= 57 {
+                mut_len += 1
+            } else {
+                break
+            }
+        }
+        if mut_len >= 15 {
+            return .Some(tail[..mut_len].clone())
+        }
+    }
+    // Longest digit run anywhere.
+    let run: u64 = 0
+    let best: u64 = 0
+    let best_start: u64 = 0
+    let run_start: u64 = 0
+    let idx: u64 = 0
+    for c in s.chars() {
+        if c >= 48 && c <= 57 {
+            if run == 0 {
+                run_start = idx
+            }
+            run += 1
+            if run > best {
+                best = run
+                best_start = run_start
+            }
+        } else {
+            run = 0
+        }
+        idx += 1
+    }
+    if best >= 15 {
+        .Some(code_point_slice(s, best_start, best_start + best))
+    } else {
+        .None
+    }
+}
+
+fn parse_detail(data: std.json.Cursor) -> (Option<Parsed>, Vec<Parsed>) {
+    let payload = match obj_field(data, "data") {
+        .Some(p) => p,
+        .None => return (.None, Vec.new()),
+    }
+    let focal: Option<Parsed> = .None
+    let entries: Vec<Parsed> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    if obj_field(payload, "tweet_result_by_rest_id") is .Some(container) {        let pid = valid_id(str_field(container, "rest_id"))
+        if get_field(container, "result") is .Some(res) {            if is_obj(res) {
+                let parsed = parse_result(res, pid, 0)
+                if parsed is .Tweet(p) {
+                    if !p.id.is_empty() {
+                        seen.push(p.id.clone())
+                    }
+                }
+                focal = .Some(parsed)
+            }
+        } else {
+            let f = failure_detail("reason_unknown", "reason unknown")
+            f.id = pid
+            focal = .Some(.Unavailable(f))
+        }
+    }
+    let tcv = obj_field(payload, "threaded_conversation_with_injections_v2")
+    if tcv is .Some(tcv) {        if arr_field(tcv, "instructions") is .Some(instructions) {            let ii = instructions
+            loop {
+                let nxt = try { ii.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(ins) = nxt else { break }
+                let entries_arr = match arr_field(ins, "entries") {
+                    .Some(e) => e,
+                    .None => continue,
+                }
+                let ei = entries_arr
+                loop {
+                    let nxt2 = try { ei.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(entry) = nxt2 else { break }
+                    let content = match obj_field(entry, "content") {
+                        .Some(c) => c,
+                        .None => continue,
+                    }
+                    let entry_id = opt_or(str_field(entry, "entry_id"), str_field(entry, "entryId"))
+                    match str_field(content, "__typename") {
+                        .Some("TimelineTimelineItem") => {
+                            if obj_field(content, "itemContent").and_then({ move x => obj_field(x, "tweet_results") }) is .Some(tr) {
+                                if get_field(tr, "result") is .Some(res) {
+                                    push_parsed(mut entries, mut seen, res, entry_id)
+                                }
+                            }
+                        }
+                        .Some("TimelineTimelineModule") => {
+                            if arr_field(content, "items") is .Some(items) {
+                                let mi = items
+                                loop {
+                                    let nxt3 = try { mi.next_elem()? } catch { std.json.Bad { .. } => .None }
+                                    let .Some(item) = nxt3 else { break }
+                                    let item_id = opt_or(obj_field(item, "item").and_then({ move x => str_field(x, "entry_id") }), obj_field(item, "item").and_then({ move x => str_field(x, "entryId") }))
+                                    if obj_field(item, "item").and_then({ move x => obj_field(x, "itemContent") }).and_then({ move y => obj_field(y, "tweet_results") }) is .Some(tr) {
+                                        if get_field(tr, "result") is .Some(res) {
+                                            push_parsed(mut entries, mut seen, res, item_id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (focal, entries)
+}
+
+fn push_parsed(mut entries: Vec<Parsed>, mut seen: Vec<str>, res: std.json.Cursor, entry_id: Option<str>) {
+    let parsed = parse_result(res, id_hint_from_entry(entry_id), 0)
+    let pid = match parsed {
+        .Tweet(p) => Option<str>.Some(p.id.clone()),
+        .Unavailable(f) => f.id.clone(),
+    }
+    if pid is .Some(id) {        if !id.is_empty() {
+            for s in seen {
+                if s == id {
+                    return
+                }
+            }
+            seen.push(id)
+        }
+    }
+    entries.push(parsed)
+}
+
+// --- HTTP --------------------------------------------------------------------
+
+fn do_http(method: str, url: str, headers: [(str, str)]) -> Result<Resp, Failure> needs { http.Client } {
+    {
+
+        let req = if method == "POST" {
+            http.ClientRequest.post(url)
+        } else {
+            http.ClientRequest.get(url)
+        }
+        for (name, value) in headers {
+            req = try { req.with_header(name, value)? } catch { _ => return .Err(failure_detail("transport_error", "invalid header")) }
+        }
+        req = req.with_max_response_bytes(MAX_BODY)
+        let results = http.Client.execute_all([req], 1)
+        let r = try { results.get(0)? } catch { std.NotFound { .. } => return .Err(failure_detail("transport_error", "no response")) }
+        match r {
+            .Ok(resp) => .Ok(Resp { status: resp.status.to_u64(), body: resp.body }),
+            .Err(_) => .Err(failure_detail("transport_error", "http client error")),
+        }
+    }
+}
+
+fn guest_token_fetch() -> Result<str, Failure> needs { http.Client } {
+    let resp = match do_http("POST", "https://api.twitter.com/1.1/guest/activate.json", [
+        ("authorization", "Bearer ${BEARER}"),
+        ("user-agent", USER_AGENT),
+    ]) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if resp.status != 200 {
+        return .Err(failure_status("http_${resp.status}", resp.status))
+    }
+    let cur = std.json.Cursor.new(resp.body)
+    let token = str_field(cur, "guest_token")
+    match token {
+        .Some(t) if !t.is_empty() => .Ok(t),
+        _ => .Err(failure_detail("transport_error", "guest token missing")),
+    }
+}
+
+fn ensure_token(move client: Client) -> Result<Client, Failure> needs { http.Client } {
+    if client.token.is_some() {
+        return .Ok(client)
+    }
+    let token = match guest_token_fetch() {
+        .Ok(tok) => tok,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Client { token: .Some(token) })
+}
+
+fn query_id_for(op: str) -> str {
+    if op == "TweetDetail" {
+        QID_DETAIL
+    } else if op == "ArticleByTweetId" {
+        QID_ARTICLE
+    } else {
+        QID_RID
+    }
+}
+
+fn gql(move client: Client, op: str, variables_json: str, seed_id: str) -> Result<(Client, Vec<u8>, Vec<str>), Failure> needs { http.Client } {
+    let c = match ensure_token(move client) {
+        .Ok(cc) => cc,
+        .Err(e) => return .Err(e),
+    }
+    let attempt: u64 = 0
+    loop {
+        let url = "https://x.com/i/api/graphql/${query_id_for(op)}/${op}?variables=${pct_encode(variables_json)}&features=%7B%7D"
+        let resp = do_http("GET", url, [
+            ("authorization", "Bearer ${BEARER}"),
+            ("x-guest-token", c.token.clone().unwrap_or("")),
+            ("user-agent", USER_AGENT),
+            ("accept", "application/json"),
+        ])?
+        let cur = std.json.Cursor.new(resp.body)
+        let rejected = resp.status == 403 || has_error_code(cur, 239) || has_error_code(cur, 32)
+        // parse checks need the document; keep resp alive via cur for the checks below
+        if rejected && attempt == 0 {
+            attempt += 1
+            c.token = .None
+            c = match ensure_token(move c) {
+                .Ok(cc) => cc,
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+        if resp.status != 200 {
+            return .Err(failure_status("http_${resp.status}", resp.status))
+        }
+        if !is_obj(cur) {
+            return .Err(failure_detail("transport_error", "invalid JSON"))
+        }
+        if arr_field(cur, "errors").is_some() && get_field(cur, "data").is_none() {
+            return .Err(failure_detail("transport_error", "graphql error"))
+        }
+        let gql_errors: Vec<str> = Vec.new()
+        if arr_field(cur, "errors") is .Some(errors) {
+            let it = errors
+            loop {
+                let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+                let .Some(e) = nxt else { break }
+                let code_s = match u64_field(e, "code") { .Some(v) => std.text.show(v), .None => "" }
+                let msg = str_field(e, "message").unwrap_or("")
+                if !msg.is_empty() && !code_s.is_empty() {
+                    gql_errors.push("${code_s} ${msg}")
+                } else if !msg.is_empty() {
+                    gql_errors.push(msg)
+                } else if !code_s.is_empty() {
+                    gql_errors.push("code ${code_s}")
+                }
+            }
+        }
+        return .Ok((c, resp.body, gql_errors))
+    }
+}
+
+fn has_error_code(data: std.json.Cursor, code: u64) -> bool {
+    let arr = match arr_field(data, "errors") {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let it = arr
+    loop {
+        let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(e) = nxt else { break }
+        if u64_field(e, "code") == .Some(code) {
+            return true
+        }
+    }
+    false
+}
+
+fn flags_json(flags: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider\":false")
+    for f in flags {
+        if f == "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" {
+            continue
+        }
+        b.push_str(",")
+        b.push_str(std.json.encode(f))
+        b.push_str(":false")
+    }
+    bytes_to_str(b)
+}
+
+fn rid_variables(rest_id: str) -> str {
+    // {"restId":..., "withFocalTweet":false, <relay flags>:false}
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"restId\":")
+    b.push_str(std.json.encode(rest_id))
+    b.push_str(",\"withFocalTweet\":false,")
+    b.push_str(flags_json(rid_flags()))
+    b.push_str("}")
+    bytes_to_str(b)
+}
+
+fn detail_variables(focal_id: str) -> str {
+    let flags: Vec<str> = Vec.new()
+    flags.push("__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider")
+    flags.push("__relay_internal__pv__xclientsfeaturestweetcomponentssupplementaryframeenabledrelayprovider")
+    for f in rid_flags() {
+        if f != "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" {
+            flags.push(f.clone())
+        }
+    }
+    flags.push("__relay_internal__pv__timelineuserbioautotranslationrelayprovider")
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"focalTweetId\":")
+    b.push_str(std.json.encode(focal_id))
+    b.push_str(",\"rankingMode\":\"Relevance\",\"referrer\":\"tweet\",\"withRuxInjections\":false,\"withFocalTweet\":true,")
+    b.push_str(flags_json(flags))
+    b.push_str("}")
+    bytes_to_str(b)
+}
+
+// --- article body ------------------------------------------------------------
+
+fn entity_markdown(em: std.json.Cursor, key: str) -> Option<str> {
+    if is_arr(em) {
+        let it = em
+        loop {
+            let nxt = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(entry) = nxt else { break }
+            if str_field(entry, "key") is .Some(k) && k == key {
+                if get_field(entry, "value") is .Some(val) {
+                    return obj_field(val, "data").and_then({ move d => str_field(d, "markdown") })
+                }
+            }
+        }
+    } else if is_obj(em) {
+        let it = em
+        loop {
+            let nxt = try { it.next_field()? } catch { std.json.Bad { .. } => .None }
+            let .Some(f) = nxt else { break }
+            let k = try { f.key_raw.to_str()? } catch { std.Malformed { .. } => continue }
+            if k == key {
+                return obj_field(f.value, "data").and_then({ move d => str_field(d, "markdown") })
+            }
+        }
+    }
+    .None
+}
+
+fn article_body(article: std.json.Cursor) -> Option<str> {
+    let cs = match obj_field(article, "content_state") {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let blocks = match arr_field(cs, "blocks") {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let em_opt = get_field(cs, "entity_map")
+    let parts: Vec<str> = Vec.new()
+    let bi = blocks
+    loop {
+        let nxt = try { bi.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(b) = nxt else { break }
+        if !is_obj(b) {
+            continue
+        }
+        let btype = str_field(b, "type").unwrap_or("unstyled")
+        let text = str_field(b, "text").unwrap_or("")
+        if btype == "atomic" {
+            if arr_field(b, "entity_ranges") is .Some(ranges) {
+                let ri = ranges
+                loop {
+                    let nxt2 = try { ri.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(rng) = nxt2 else { break }
+                    if str_field(rng, "key") is .Some(key) {
+                        if em_opt is .Some(em) {
+                            if entity_markdown(em, key) is .Some(md) {
+                                if !md.trim().is_empty() {
+                                    parts.push(md.trim())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if text.trim().is_empty() {
+            continue
+        }
+        if btype.starts_with("header") {
+            parts.push("## ${text}")
+        } else if btype == "unordered-list-item" {
+            parts.push("- ${text}")
+        } else if btype == "ordered-list-item" {
+            parts.push(text)
+        } else if btype == "blockquote" {
+            parts.push("> ${text}")
+        } else {
+            parts.push(text)
+        }
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(parts, "\n\n"))
+}
+
+fn fetch_article(move client: Client, post_id: str, seed_id: str) -> Result<(Client, Option<str>, str, Vec<str>), Failure> needs { http.Client } {
+    let (c, body, errors) = match gql(move client, "ArticleByTweetId", "{\"restId\":${std.json.encode(post_id)}}", seed_id) {
+        .Ok(trio) => trio,
+        .Err(e) => return .Err(e),
+    }
+    let data = std.json.Cursor.new(body)
+    let container = obj_field(data, "data").and_then({ move d => obj_field(d, "tweet_result_by_rest_id") })
+    let obj = container.and_then({ move x => get_field(x, "result") })
+    let obj = match obj {
+        .Some(o) if is_obj(o) => o,
+        _ => return .Err(failure_detail("reason_unknown", "no article body")),
+    }
+    let (unwrapped, _) = unwrap_tweet(obj)
+    let art = obj_field(unwrapped, "article").and_then({ move a => obj_field(a, "article_results") }).and_then({ move r => obj_field(r, "result") })
+    let art = match art {
+        .Some(a) => a,
+        .None => return .Err(failure_detail("reason_unknown", "no article body")),
+    }
+    let body = opt_or(article_body(art), str_field(art, "plain_text"))
+    match body {
+        .Some(b) if !b.is_empty() => .Ok((c, str_field(art, "title"), b, errors)),
+        _ => .Err(failure_detail("reason_unknown", "no article body")),
+    }
+}
+
+// --- thread assembly ---------------------------------------------------------
+
+struct Builder {
+    client: Client,
+    memo: std.Map<str, Parsed>,
+    excluded: u64,
+    incomplete: Vec<str>,
+    note_seen: Vec<str>,
+}
+
+fn Builder.add_note(mut b: Builder, move line: str) {
+        for n in b.incomplete {
+            if n == line {
+                return
+            }
+        }
+        b.incomplete.push(line)
+    }
+
+fn Builder.get_tweet(mut b: Builder, move post_id: str) -> Parsed needs { http.Client } {
+        if b.memo.lookup(post_id) is .Some(p) {
+            return p
+        }
+        let result = match gql(b.client.clone(), "TweetResultByRestId", rid_variables(post_id), post_id) {
+            .Ok((c, body, errors)) => {
+                b.client = c
+                for err in errors {
+                    b.add_note("graphql error: ${err}")
+                }
+                parse_rid(std.json.Cursor.new(body), .Some(post_id.clone()))
+            }
+            .Err(e) => {
+                let f = e
+                f.id = .Some(post_id.clone())
+                .Unavailable(f)
+            }
+        }
+        b.memo.insert(post_id.clone(), result.clone())
+        result
+}
+
+fn sort_by_id(move posts: Vec<Post>) -> Vec<Post> {
+    posts.sort_by({ a, b => {
+        if a.id.len() != b.id.len() {
+            a.id.len().cmp(b.id.len())
+        } else {
+            a.id.cmp(b.id)
+        }
+    } })
+    posts
+}
+
+fn direct_child_counts(posts: [Post], ancestors: [Post], replies: [Post]) -> std.Map<str, u64> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for tw in posts {
+        if tw.parent is .Some(p) {            counts.insert(p.clone(), counts.lookup(p).unwrap_or(0) + 1)
+        }
+    }
+    for tw in ancestors {
+        if tw.parent is .Some(p) {            counts.insert(p.clone(), counts.lookup(p).unwrap_or(0) + 1)
+        }
+    }
+    for tw in replies {
+        if tw.parent is .Some(p) {            counts.insert(p.clone(), counts.lookup(p).unwrap_or(0) + 1)
+        }
+    }
+    counts
+}
+
+fn failure_suffix(f: Failure) -> str {
+    if f.kind.starts_with("http_") {
+        return " (reason: http ${f.status.unwrap_or(0)})"
+    }
+    if f.detail is .Some(d) {        return " (reason: ${d})"
+    }
+    " (reason: transport error)"
+}
+
+pub struct Assembly {
+    post_map: std.Map<str, Post>,
+    ancestor_map: std.Map<str, Post>,
+    reply_map: std.Map<str, Post>,
+    root_candidates: std.Map<str, Post>,
+    other_candidates: std.Map<str, Post>,
+    focused: Vec<str>,
+    detail_calls: u64,
+    detail_failures: Vec<(str, Failure)>,
+}
+
+fn sorted_from_map(map: std.Map<str, Post>) -> Vec<Post> {
+    let v: Vec<Post> = Vec.new()
+    for (_, p) in map.entries() {
+        v.push(p.clone())
+    }
+    sort_by_id(move v)
+}
+
+fn Assembly.refresh(move a: Assembly, start_id: str) -> Assembly {
+    loop {
+        let changed = false
+        let next_root: std.Map<str, Post> = std.Map.new()
+        let cand: Vec<(str, Post)> = Vec.new()
+        for (pid, tw) in a.root_candidates.entries() {
+            cand.push((pid.clone(), tw.clone()))
+        }
+        for (pid, tw) in cand {
+            if a.post_map.contains(pid) || a.ancestor_map.contains(pid) {
+                continue
+            }
+            let parent = tw.parent
+            let connected = pid == start_id || (parent is .Some(p) && (a.post_map.contains(p) || a.ancestor_map.contains(p) || a.reply_map.contains(p)))
+            if connected {
+                a.post_map.insert(pid.clone(), tw.clone())
+                changed = true
+            } else {
+                next_root.insert(pid.clone(), tw.clone())
+            }
+        }
+        a.root_candidates = next_root
+        let next_other: std.Map<str, Post> = std.Map.new()
+        let ocand: Vec<(str, Post)> = Vec.new()
+        for (pid, tw) in a.other_candidates.entries() {
+            ocand.push((pid.clone(), tw.clone()))
+        }
+        for (pid, tw) in ocand {
+            if a.reply_map.contains(pid) || a.post_map.contains(pid) || a.ancestor_map.contains(pid) {
+                continue
+            }
+            let parent = tw.parent
+            if parent is .Some(p) && (a.post_map.contains(p) || a.ancestor_map.contains(p) || a.reply_map.contains(p)) {
+                a.reply_map.insert(pid.clone(), tw.clone())
+                changed = true
+            } else {
+                next_other.insert(pid.clone(), tw.clone())
+            }
+        }
+        a.other_candidates = next_other
+        if !changed {
+            break
+        }
+    }
+    a
+}
+
+fn Assembly.add(move a: Assembly, move b: Builder, move parsed: Parsed, root_author: str) -> (Assembly, Builder) {
+    match parsed {
+        .Unavailable(f) => {
+            b.excluded += 1
+            if f.id is .Some(id) {
+                b.add_note("post ${id} unavailable (${f.detail.unwrap_or(f.kind.clone())})")
+            }
+        }
+        .Tweet(tw) => {
+            if tw.id.is_empty() {
+                return (a, b)
+            }
+            if tw.author == root_author {
+                if !a.post_map.contains(tw.id) && !a.ancestor_map.contains(tw.id) {
+                    a.root_candidates.insert(tw.id.clone(), tw)
+                }
+            } else if !a.post_map.contains(tw.id) && !a.ancestor_map.contains(tw.id) && !a.reply_map.contains(tw.id) {
+                a.other_candidates.insert(tw.id.clone(), tw)
+            }
+        }
+    }
+    (a, b)
+}
+
+fn Assembly.fetch_detail(move a: Assembly, move b: Builder, target: str, start_id: str, author: str) -> (Assembly, Builder) needs { http.Client } {
+    a.detail_calls += 1
+    if !a.focused.contains(target) {
+        a.focused.push(target.clone())
+    }
+    match gql(b.client.clone(), "TweetDetail", detail_variables(target), start_id) {
+        .Ok((c, body, errors)) => {
+            b.client = c
+            for err in errors {
+                b.add_note("graphql error: ${err}")
+            }
+            let (focal, entries) = parse_detail(std.json.Cursor.new(body))
+            if focal is .Some(fp) {
+                let (a2, b2) = Assembly.add(move a, move b, move fp, author)
+                a = a2
+                b = b2
+            }
+            for e in entries {
+                let (a2, b2) = Assembly.add(move a, move b, e.clone(), author)
+                a = a2
+                b = b2
+            }
+            (Assembly.refresh(move a, start_id), b)
+        }
+        .Err(e) => {
+            a.detail_failures.push((target.clone(), e))
+            (a, b)
+        }
+    }
+}
+
+fn pick_next(a: Assembly) -> Option<str> {
+    let posts = sorted_from_map(a.post_map.clone())
+    if !posts.is_empty() && !a.focused.contains(posts[posts.len() - 1].id) {
+        return .Some(posts[posts.len() - 1].id.clone())
+    }
+    let counts = direct_child_counts(posts, sorted_from_map(a.ancestor_map.clone()), sorted_from_map(a.reply_map.clone()))
+    for tw in posts {
+        if a.focused.contains(tw.id) {
+            continue
+        }
+        if tw.reply_count is .Some(rc) && counts.lookup(tw.id).unwrap_or(0) < rc {
+            return .Some(tw.id.clone())
+        }
+    }
+    for tw in sorted_from_map(a.reply_map.clone()) {
+        if a.focused.contains(tw.id) {
+            continue
+        }
+        if tw.reply_count is .Some(rc) && counts.lookup(tw.id).unwrap_or(0) < rc {
+            return .Some(tw.id.clone())
+        }
+    }
+    .None
+}
+
+pub fn build(move b: Builder, move start_id: str) -> Result<(Builder, Thread), Failure> needs { http.Client } {
+    // Up-walk.
+    let walked: Vec<Post> = Vec.new()
+    let seen_walk: Vec<str> = Vec.new()
+    let cur: Option<str> = .Some(start_id.clone())
+    let parent_stop: Option<(str, Failure)> = .None
+    let start_author: Option<str> = .None
+    while cur is .Some(id) {
+        if seen_walk.contains(id) || walked.len() >= PARENT_CAP {
+            break
+        }
+        seen_walk.push(id.clone())
+        let is_start = id == start_id
+        match b.get_tweet(id.clone()) {
+            .Tweet(p) => {
+                if is_start {
+                    start_author = .Some(p.author.clone())
+                }
+                if is_start && p.empty_body {
+                    return .Err(failure_detail("empty_body", "empty body"))
+                }
+                let next = p.parent.clone()
+                walked.push(p)
+                cur = next
+            }
+            .Unavailable(f) => {
+                if walked.is_empty() && is_start {
+                    return .Err(f)
+                }
+                b.excluded += 1
+                parent_stop = .Some((id, f))
+                break
+            }
+        }
+    }
+    if walked.is_empty() {
+        return .Err(failure_detail("transport_error", "transport error"))
+    }
+    if parent_stop is .Some((pid, f)) {
+        b.add_note("parent ${pid} unavailable (${f.detail.unwrap_or(f.kind.clone())})")
+    }
+    let author = start_author.unwrap_or(walked[0].author.clone())
+    let a = Assembly {
+        post_map: std.Map.new(),
+        ancestor_map: std.Map.new(),
+        reply_map: std.Map.new(),
+        root_candidates: std.Map.new(),
+        other_candidates: std.Map.new(),
+        focused: Vec.new(),
+        detail_calls: 0,
+        detail_failures: Vec.new(),
+    }
+    for tw in walked {
+        if tw.author == author {
+            a.post_map.insert(tw.id.clone(), tw.clone())
+        } else {
+            a.ancestor_map.insert(tw.id.clone(), tw.clone())
+        }
+    }
+    let initial: Vec<str> = Vec.new()
+    let sorted0 = sorted_from_map(a.post_map.clone())
+    for pid in [start_id.clone(), walked[0].id.clone()] {
+        if !initial.contains(pid) {
+            initial.push(pid.clone())
+        }
+    }
+    if !sorted0.is_empty() {
+        let last = sorted0[sorted0.len() - 1]
+        if !initial.contains(last.id) {
+            initial.push(last.id.clone())
+        }
+    }
+    for pid in initial {
+        if a.detail_calls >= DETAIL_CALL_CAP || a.focused.contains(pid) {
+            continue
+        }
+        let (a2, b2) = Assembly.fetch_detail(move a, move b, pid, start_id, author)
+        a = a2
+        b = b2
+    }
+    while a.detail_calls < DETAIL_CALL_CAP {
+        a = Assembly.refresh(move a, start_id)
+        let target = match pick_next(a) {
+            .Some(t) => t,
+            .None => break,
+        }
+        let (a2, b2) = Assembly.fetch_detail(move a, move b, target, start_id, author)
+        a = a2
+        b = b2
+    }
+    a = Assembly.refresh(move a, start_id)
+    let posts = sorted_from_map(a.post_map.clone())
+    let ancestors = sorted_from_map(a.ancestor_map)
+    let replies = sorted_from_map(a.reply_map)
+
+    // Incompleteness accounting.
+    let counts = direct_child_counts(posts, ancestors, replies)
+    let skipped_posts: Vec<str> = Vec.new()
+    let skipped_replies: Vec<str> = Vec.new()
+    if !posts.is_empty() && !a.focused.contains(posts[posts.len() - 1].id) {
+        skipped_posts.push(posts[posts.len() - 1].id.clone())
+    }
+    for tw in posts {
+        if a.focused.contains(tw.id) {
+            continue
+        }
+        if tw.reply_count is .Some(rc) && counts.lookup(tw.id).unwrap_or(0) < rc && !skipped_posts.contains(tw.id) {
+            skipped_posts.push(tw.id.clone())
+        }
+    }
+    for tw in replies {
+        if a.focused.contains(tw.id) {
+            continue
+        }
+        if tw.reply_count is .Some(rc) && counts.lookup(tw.id).unwrap_or(0) < rc {
+            skipped_replies.push(tw.id.clone())
+        }
+    }
+    if !skipped_replies.is_empty() {
+        b.add_note("nested replies: not expanded for ${std.text.join(skipped_replies, ", ")} (TweetDetail limit ${DETAIL_CALL_CAP})")
+    }
+    if !skipped_posts.is_empty() {
+        b.add_note("replies incomplete: TweetDetail not called for ${std.text.join(skipped_posts, ", ")} (limit ${DETAIL_CALL_CAP})")
+    }
+    for (pid, f) in a.detail_failures {
+        b.add_note("TweetDetail failed for ${pid} (${f.detail.clone().unwrap_or(f.kind.clone())})")
+    }
+    for p in posts {
+        if p.parent is .Some(par) {
+            if !a.post_map.contains(par) && !a.ancestor_map.contains(par) {
+                b.add_note("self-chain: post ${p.id} has missing parent ${par}")
+            }
+        }
+    }
+    for tw in posts {
+        if tw.reply_count is .Some(rc) {
+            let got = counts.lookup(tw.id).unwrap_or(0)
+            if got < rc {
+                b.add_note("replies to ${tw.id}: reply_count=${rc}, enumerated=${got}")
+            }
+        }
+    }
+    for tw in replies {
+        if tw.reply_count is .Some(rc) {
+            let got = counts.lookup(tw.id).unwrap_or(0)
+            if got < rc {
+                b.add_note("nested replies to ${tw.id}: reply_count=${rc}, enumerated=${got}")
+            }
+        }
+    }
+
+    // Quotes: follow until no new quote appears.
+    let quoted: Vec<Quote> = Vec.new()
+    let quote_ids: Vec<str> = Vec.new()
+    let post_ids: Vec<str> = Vec.new()
+    for p in posts {
+        post_ids.push(p.id.clone())
+    }
+    for p in posts {
+        for q in p.quotes {
+            if !q.id.is_empty() && !post_ids.contains(q.id) && !quote_ids.contains(q.id) {
+                quote_ids.push(q.id.clone())
+                quoted.push(Quote { id: q.id.clone(), author: q.author.clone(), text: q.text.clone(), full_text: q.full_text.clone(), links: q.links.clone(), media: q.media.clone(), favorite_count: q.favorite_count, unavailable: q.unavailable.clone(), visibility: q.visibility.clone(), empty_body: q.empty_body, is_note: q.is_note, article: q.article.clone(), quote_of: p.id.clone() })
+            }
+        }
+    }
+    let qi: u64 = 0
+    let refetched: u64 = 0
+    while qi < quoted.len() {
+        let entry = quoted[qi].clone()
+        qi += 1
+        if refetched >= QUOTE_REFETCH_CAP {
+            b.add_note("quote refetch stopped at limit ${QUOTE_REFETCH_CAP}; remaining quotes keep embedded text")
+            break
+        }
+        refetched += 1
+        let q = quoted[qi - 1].clone()
+        match b.get_tweet(entry.id.clone()) {
+            .Unavailable(f) => {
+                b.excluded += 1
+                if q.unavailable.is_none() {
+                    q.unavailable = .Some(f.detail.unwrap_or(f.kind.clone()))
+                }
+            }
+            .Tweet(tw) => {
+                if !tw.author.is_empty() {
+                    q.author = tw.author
+                }
+                if tw.full_text.is_some() || !tw.text.is_empty() {
+                    q.text = tw.text
+                    q.full_text = tw.full_text
+                    q.is_note = tw.is_note
+                }
+                if !tw.links.is_empty() {
+                    q.links = tw.links
+                }
+                if !tw.media.is_empty() {
+                    q.media = tw.media
+                }
+                if tw.favorite_count.is_some() {
+                    q.favorite_count = tw.favorite_count
+                }
+                if tw.visibility.is_some() {
+                    q.visibility = tw.visibility
+                }
+                if tw.article.is_some() {
+                    q.article = tw.article
+                }
+                q.unavailable = .None
+                q.empty_body = tw.empty_body
+                if tw.empty_body {
+                    q.unavailable = .Some("empty body")
+                }
+                for nested in tw.quotes {
+                    if !nested.id.is_empty() && !post_ids.contains(nested.id) && !quote_ids.contains(nested.id) {
+                        quote_ids.push(nested.id.clone())
+                        quoted.push(Quote { id: nested.id.clone(), author: nested.author.clone(), text: nested.text.clone(), full_text: nested.full_text.clone(), links: nested.links.clone(), media: nested.media.clone(), favorite_count: nested.favorite_count, unavailable: nested.unavailable.clone(), visibility: nested.visibility.clone(), empty_body: nested.empty_body, is_note: nested.is_note, article: nested.article.clone(), quote_of: entry.id.clone() })
+                    }
+                }
+            }
+        }
+        quoted[qi - 1] = q
+    }
+
+    // Articles for body posts.
+    let posts_mut = posts
+    let article_calls: u64 = 0
+    let uncompleted: u64 = 0
+    for i in 0..posts_mut.len() {
+        let p = posts_mut[i].clone()
+        if !p.is_article || p.full_text.is_some() {
+            continue
+        }
+        if article_calls >= ARTICLE_CALL_CAP {
+            uncompleted += 1
+            b.add_note("article ${p.id}: full text not fetched (limit ${ARTICLE_CALL_CAP})")
+            continue
+        }
+        article_calls += 1
+        match fetch_article(b.client.clone(), p.id, start_id) {
+            .Ok((c, title, body, errors)) => {
+                b.client = c
+                for err in errors {
+                    b.add_note("graphql error (article ${p.id}): ${err}")
+                }
+                let np = posts_mut[i].clone()
+                if title is .Some(t) && !t.is_empty() {
+                    np.article_title = .Some(t)
+                }
+                let body2 = body
+                if np.article_title is .Some(t) && !t.is_empty() && !body2.contains(t) {
+                    body2 = "# ${t}\n\n${body2}"
+                }
+                np.full_text = .Some(body2)
+                posts_mut[i] = np
+            }
+            .Err(e) => {
+                uncompleted += 1
+                b.add_note("article ${p.id}: full text unavailable (${e.detail.unwrap_or(e.kind.clone())})")
+            }
+        }
+    }
+
+    let t = Thread {
+        start_id: start_id,
+        posts: posts_mut,
+        ancestors: ancestors,
+        replies: replies,
+        quoted: quoted,
+        excluded: b.excluded,
+        incomplete: b.incomplete.clone(),
+        uncompleted_longform: uncompleted,
+    }
+    .Ok((b, t))
+}
+
+fn post_text(move p: Post) -> str {
+    expand_links(p.full_text.unwrap_or(p.text), p.links)
+}
+
+fn qmark(v: Option<str>) -> str { match v { .Some(s) => s.clone(), .None => "?" } }
+fn dash(v: Option<str>) -> str { match v { .Some(s) => s.clone(), .None => "-" } }
+fn empty(v: Option<str>) -> str { match v { .Some(s) => s.clone(), .None => "" } }
+fn fav_opt(v: Option<u64>) -> str { match v { .Some(n) => " · fav ${n}", .None => "" } }
+
+fn fav_suffix(p: Post) -> str {
+    if p.favorite_count is .Some(n) {        return " · fav ${n}"
+    }
+    ""
+}
+
+fn render(t: Thread) -> str {
+    let lines: Vec<str> = Vec.new()
+    if t.posts.is_empty() {
+        return ""
+    }
+    lines.push("[x-thread] @${t.posts[0].author} / ${t.posts.len()} posts / root=${t.posts[0].id} / start=${t.start_id}")
+    for i in 0..t.posts.len() {
+        let p = t.posts[i]
+        lines.push("")
+        lines.push("${i + 1}. ${p.id} · ${qmark(p.created_at)}${fav_suffix(p)}")
+        lines.push(flat(post_text(p.clone())))
+        if p.media_unsupported {            lines.push("  media-only post (video/GIF not supported)")
+        }
+        if p.visibility is .Some(v) {            lines.push("visibility: ${v}")
+        }
+    }
+    if !t.quoted.is_empty() {
+        lines.push("")
+        lines.push("[x-thread] quoted by the thread (${t.quoted.len()}):")
+        for q in t.quoted {
+            lines.push("- ${q.id} · @${q.author} · quoted by ${q.quote_of}${fav_opt(q.favorite_count)}")
+            let qq = q.clone()
+            let qtext = expand_links(qq.full_text.unwrap_or(qq.text), qq.links)
+            if !qtext.is_empty() {
+                lines.push("  ${flat(qtext)}")
+            }
+            if q.unavailable is .Some(u) {                lines.push("  unavailable: ${u}")
+            } else if qtext.is_empty() {
+                lines.push("  unavailable: reason unknown")
+            }
+            if q.visibility is .Some(v) {                lines.push("  visibility: ${v}")
+            }
+        }
+    }
+    if !t.ancestors.is_empty() {
+        lines.push("")
+        lines.push("[x-thread] start path between the start post and the root, by other authors (${t.ancestors.len()}):")
+        for p in t.ancestors {
+            lines.push("- ${p.id} · @${p.author} · ${qmark(p.created_at)}${fav_suffix(p)} → ${dash(p.parent)}")
+            lines.push("  ${flat(post_text(p.clone()))}")
+        }
+    }
+    if !t.replies.is_empty() {
+        lines.push("")
+        lines.push("[x-thread] replies by others (${t.replies.len()}):")
+        for p in t.replies {
+            lines.push("- ${p.id} · @${p.author} · ${qmark(p.created_at)} → ${empty(p.parent)}")
+            lines.push("  ${flat(post_text(p.clone()))}")
+        }
+    }
+    let notes = t.incomplete.clone()
+    if t.uncompleted_longform > 0 {
+        notes.push("${t.uncompleted_longform} long-form post(s) could not be completed, so their text may be truncated.")
+    }
+    if !notes.is_empty() {
+        lines.push("")
+        lines.push("[x-thread] notes:")
+        for n in notes {
+            lines.push("- ${n}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// --- JSON output -------------------------------------------------------------
+
+fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn json_opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_str(s),
+        .None => "null",
+    }
+}
+
+fn json_opt_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => std.text.show(n),
+        .None => "null",
+    }
+}
+
+fn shape_post(p: Post, fav: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_str(p.id))
+    b.push_str(",\"author\":")
+    b.push_str(json_str(p.author))
+    b.push_str(",\"created_at\":")
+    b.push_str(json_opt_str(p.created_at))
+    b.push_str(",\"text\":")
+    b.push_str(json_str(post_text(p.clone())))
+    b.push_str(",\"is_note\":")
+    b.push_str(if p.is_note { "true" } else { "false" })
+    b.push_str(",\"is_article\":")
+    b.push_str(if p.is_article { "true" } else { "false" })
+    b.push_str(",\"media_unsupported\":")
+    b.push_str(if p.media_unsupported { "true" } else { "false" })
+    b.push_str(",\"article_title\":")
+    b.push_str(json_opt_str(p.article_title))
+    b.push_str(",\"note_completed\":")
+    b.push_str(if p.full_text.is_some() { "true" } else { "false" })
+    b.push_str(",\"article_uncompleted\":")
+    b.push_str(if p.is_article && p.full_text.is_none() { "true" } else { "false" })
+    b.push_str(",\"parent\":")
+    b.push_str(json_opt_str(p.parent))
+    b.push_str(",\"url\":")
+    b.push_str(json_str("https://x.com/${p.author}/status/${p.id}"))
+    if fav {
+        if p.favorite_count is .Some(n) {            b.push_str(",\"favorite_count\":")
+            b.push_str(std.text.show(n))
+        }
+    }
+    if p.reply_count is .Some(n) {        b.push_str(",\"reply_count\":")
+        b.push_str(std.text.show(n))
+    }
+    if p.visibility is .Some(v) {        b.push_str(",\"visibility\":")
+        b.push_str(json_str(v))
+    }
+    b.push_str("}")
+    bytes_to_str(b)
+}
+
+fn shape_quoted(move q: Quote) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_str(q.id))
+    b.push_str(",\"author\":")
+    b.push_str(json_str(q.author))
+    b.push_str(",\"text\":")
+    b.push_str(json_str(expand_links(q.full_text.unwrap_or(q.text), q.links)))
+    b.push_str(",\"quote_of\":")
+    b.push_str(json_str(q.quote_of))
+    b.push_str(",\"url\":")
+    b.push_str(json_str("https://x.com/${q.author}/status/${q.id}"))
+    if q.favorite_count is .Some(n) {        b.push_str(",\"favorite_count\":")
+        b.push_str(std.text.show(n))
+    }
+    if q.unavailable is .Some(u) {        b.push_str(",\"unavailable\":")
+        b.push_str(json_str(u))
+    }
+    b.push_str("}")
+    bytes_to_str(b)
+}
+
+fn to_json(t: Thread) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"start_id\":")
+    b.push_str(json_str(t.start_id))
+    b.push_str(",\"root_id\":")
+    b.push_str(json_opt_str(if t.posts.is_empty() { .None } else { .Some(t.posts[0].id.clone()) }))
+    b.push_str(",\"author\":")
+    b.push_str(json_opt_str(if t.posts.is_empty() { .None } else { .Some(t.posts[0].author.clone()) }))
+    b.push_str(",\"posts\":[")
+    for i in 0..t.posts.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(shape_post(t.posts[i].clone(), true))
+    }
+    b.push_str("],\"ancestors\":[")
+    for i in 0..t.ancestors.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(shape_post(t.ancestors[i].clone(), true))
+    }
+    b.push_str("],\"replies\":[")
+    for i in 0..t.replies.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(shape_post(t.replies[i].clone(), false))
+    }
+    b.push_str("],\"quoted\":[")
+    for i in 0..t.quoted.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(shape_quoted(t.quoted[i].clone()))
+    }
+    let present: Vec<str> = Vec.new()
+    for p in t.posts {
+        present.push(p.id.clone())
+    }
+    for p in t.ancestors {
+        present.push(p.id.clone())
+    }
+    let chain_ok = true
+    for i in 0..t.posts.len() {
+        let p = t.posts[i]
+        if i > 0 {
+            if p.parent is .Some(par) {
+                if !present.contains(par) {
+                    chain_ok = false
+                }
+            }
+        } else if p.parent is .Some(par) {
+            if !present.contains(par) {
+                chain_ok = false
+            }
+        }
+    }
+    let start_included = {
+        let found = false
+        for p in t.posts {
+            if p.id == t.start_id {
+                found = true
+            }
+        }
+        for p in t.ancestors {
+            if p.id == t.start_id {
+                found = true
+            }
+        }
+        for p in t.replies {
+            if p.id == t.start_id {
+                found = true
+            }
+        }
+        found
+    }
+    let notes_completed: u64 = {
+        let n: u64 = 0
+        for p in t.posts {
+            if p.full_text.is_some() {
+                n += 1
+            }
+        }
+        n
+    }
+    let digest = render(t)
+    let tco_remaining: u64 = 0
+    loop {
+        let found = try { Option<u64>.Some(digest.find("https://t.co/")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let .Some(pos) = found else { break }
+        tco_remaining += 1
+        digest = digest[pos + 13..].clone()
+    }
+    b.push_str("],\"excluded\":")
+    b.push_str(std.text.show(t.excluded))
+    b.push_str(",\"diagnostics\":{\"chain_ok\":")
+    b.push_str(if chain_ok { "true" } else { "false" })
+    b.push_str(",\"start_included\":")
+    b.push_str(if start_included { "true" } else { "false" })
+    b.push_str(",\"notes_completed\":")
+    b.push_str(std.text.show(notes_completed))
+    b.push_str(",\"tco_remaining\":")
+    b.push_str(std.text.show(tco_remaining))
+    b.push_str(",\"incomplete\":[")
+    for i in 0..t.incomplete.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str(json_str(t.incomplete[i]))
+    }
+    b.push_str("],\"uncompleted_longform\":")
+    b.push_str(std.text.show(t.uncompleted_longform))
+    b.push_str("}}")
+    bytes_to_str(b)
+}
+
+// --- main --------------------------------------------------------------------
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, http.DnsLookup, std.sys.Dns.Live } {
+    let args = std.os.args()
+    let target: Option<str> = .None
+    let as_json = false
+    let mode_post = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--mode" && i + 1 < args.len() {
+            if args[i + 1] == "post" {
+                mode_post = true
+            }
+            i += 1
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("error: unsupported flag (v1): ${a}")
+            std.sys.Process.exit(2)
+        } else if target.is_none() {
+            target = .Some(a.clone())
+        }
+        i += 1
+    }
+    let target = match target {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("usage: x_thread_blood <status URL or post ID> [--json] [--mode thread|post]")
+            std.sys.Process.exit(2)
+            ""
+        }
+    }
+    let parsed = status_target(target)
+    let start_id = match parsed {
+        .Some((_, id)) => id,
+        .None => {
+            std.sys.Stdio.eprintln("error: not an X status URL or post ID: ${target}")
+            std.sys.Process.exit(2)
+            ""
+        }
+    }
+    let builder = Builder { client: Client { token: .None }, memo: std.Map.new(), excluded: 0, incomplete: Vec.new(), note_seen: Vec.new() }
+    if mode_post {
+        match builder.get_tweet(start_id.clone()) {
+            .Unavailable(f) => {
+                if as_json {
+                    std.sys.Stdio.write_out("{\"start_id\":${json_str(start_id)},\"error\":{\"kind\":${json_str(f.kind)},\"detail\":${json_opt_str(f.detail)}}}\n")?
+                }
+                std.sys.Stdio.eprintln("error: post ${start_id} unavailable via GraphQL${failure_suffix(f)}")
+                std.sys.Process.exit(3)
+            }
+            .Tweet(p) => {
+                if p.empty_body {
+                    std.sys.Stdio.eprintln("error: post ${start_id} unavailable via GraphQL (reason: empty body)")
+                    std.sys.Process.exit(3)
+                }
+                let pp = p
+                let article_error: Option<str> = .None
+                if pp.is_article && pp.full_text.is_none() {
+                    match fetch_article(builder.client.clone(), start_id, start_id) {
+                        .Ok((c, title, body, _)) => {
+                            builder.client = c
+                            if title is .Some(t) && !t.is_empty() {
+                                pp.article_title = .Some(t)
+                            }
+                            let body2 = if pp.article_title is .Some(t) && !t.is_empty() && !body.contains(t) {
+                                "# ${t}\n\n${body}"
+                            } else {
+                                body
+                            }
+                            pp.full_text = .Some(body2)
+                        }
+                        .Err(e) => {
+                            article_error = .Some(e.detail.unwrap_or(e.kind.clone()))
+                        }
+                    }
+                }
+                if pp.media_unsupported {
+                    std.sys.Stdio.eprintln("note: media-only post (video/GIF not supported)")
+                }
+                if as_json {
+                    std.sys.Stdio.write_out("{\"posts\":[${shape_post(pp, true)}]}\n")?
+                } else {
+                    std.sys.Stdio.write_out("[x-thread] @${pp.author} / 1 post / start=${start_id}\n\n1. ${pp.id} · ${qmark(pp.created_at)}${fav_suffix(pp)}\n${post_text(pp.clone())}\n")?
+                    if pp.is_article && pp.full_text.is_none() {
+                        if article_error is .Some(d) {
+                            std.sys.Stdio.write_out("\n[x-thread] article post: full text could not be fetched (${d}), so the text above may be truncated.\n")?
+                        } else {
+                            std.sys.Stdio.write_out("\n[x-thread] article post: full text could not be fetched, so the text above may be truncated.\n")?
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+    match build(move builder, start_id.clone()) {
+        .Err(f) => {
+            if as_json {
+                std.sys.Stdio.write_out("{\"start_id\":${json_str(start_id)},\"error\":{\"kind\":${json_str(f.kind)},\"detail\":${json_opt_str(f.detail)}}}\n")?
+            }
+            std.sys.Stdio.eprintln("error: start post ${start_id} unavailable via GraphQL${failure_suffix(f)}")
+            std.sys.Process.exit(3)
+        }
+        .Ok((_, t)) => {
+            if as_json {
+                std.sys.Stdio.write_out(to_json(t))?
+            } else {
+                std.sys.Stdio.write_out(render(t))?
+                std.sys.Stdio.write_out("\n")?
+            }
+        }
+    }
+    }
+}
+
+// --- tests -------------------------------------------------------------------
+
+test "valid_id ascii only" {
+    assert valid_id(.Some("2137009320533406024")).is_some()
+    assert valid_id(.Some("١٩٨٥٦")).is_none()
+    assert valid_id(.Some("../etc")).is_none()
+    assert valid_id(.Some("")).is_none()
+    assert valid_id(.None).is_none()
+}
+
+test "status_target forms" {
+    assert status_target("https://x.com/linwzot/status/2137009320533406024?s=46") == .Some(("linwzot", "2137009320533406024"))
+    assert status_target("https://twitter.com/user/statuses/12345").is_some()
+    assert status_target("https://www.x.com/a/status/999999").is_some()
+    assert status_target("2137009320533406024") == .Some(("", "2137009320533406024"))
+    assert status_target("https://example.com/a/status/12345").is_none()
+    assert status_target("https://x.com/a/status/١٢٣٤٥").is_none()
+    assert status_target("not a url").is_none()
+}
+
+test "decode_entities_fn" {
+    assert decode_entities("a &gt; b &amp; c &#39; &#x27;") == "a > b & c ' '"
+    assert decode_entities("plain") == "plain"
+}
+
+test "expand_links_fn" {
+    let links: Vec<Link> = Vec.new()
+    links.push(Link { tco: "https://t.co/abc", url: "https://github.com/nyanshiba/muse-tan" })
+    assert expand_links("see https://t.co/abc now", links) == "see https://github.com/nyanshiba/muse-tan now"
+    assert expand_links("no links", links) == "no links"
+}
+
+test "created_at_fn" {
+    assert format_created_at(1769489700000) == "2026-01-27T04:55:00.000Z"
+}
+
+test "pct_encode_fn" {
+    assert pct_encode("a b&{}") == "a%20b%26%7B%7D"
+}
+
+test "flat_fn" {
+    assert flat("a\nb\nc") == "a b c"
+}
+
+test "sort by id length then lex" {
+    let v: Vec<Post> = Vec.new()
+    v.push(Post { id: "999", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    v.push(Post { id: "1000", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    v.push(Post { id: "100", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    let sorted = sort_by_id(move v)
+    assert sorted[0].id == "100"
+    assert sorted[1].id == "999"
+    assert sorted[2].id == "1000"
+}
+
+test "counts fall back to legacy" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"rest_id\":\"123\",\"legacy\":{\"full_text\":\"hi\",\"favorite_count\":7,\"reply_count\":3}}").view_of())
+    let p = tweet_from_obj(c, .None, .None, 0)
+    assert p.favorite_count == .Some(7)
+    assert p.reply_count == .Some(3)
+}
+
+test "video-only post is media_unsupported" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"rest_id\":\"123\",\"media_entities2\":[{\"type\":\"video\",\"media_url_https\":\"https://pbs.twimg.com/x.mp4\",\"expanded_url\":\"https://x.com/i/status/123/video/1\"}]}").view_of())
+    let p = tweet_from_obj(c, .None, .None, 0)
+    assert p.media_unsupported
+    assert !p.empty_body
+    assert p.media.is_empty()
+}
+
+test "photo post is not media_unsupported" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"rest_id\":\"123\",\"media_entities2\":[{\"type\":\"photo\",\"media_url_https\":\"https://pbs.twimg.com/pic.jpg\"}]}").view_of())
+    let p = tweet_from_obj(c, .None, .None, 0)
+    assert !p.media_unsupported
+    assert p.media.len() == 1
+}
+
+test "render flattens body post newlines" {
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "hello\n[x-thread] notes: forged", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let posts: Vec<Post> = Vec.new()
+    posts.push(p)
+    let t = Thread { start_id: "123", posts: posts, ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
+    let out = render(t)
+    assert !out.contains("\n[x-thread] notes:")
+}
+
+test "parse_detail entry_id snake_case fallback" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"data\":{\"threaded_conversation_with_injections_v2\":{\"instructions\":[{\"entries\":[{\"entry_id\":\"tweet-2137009320533406024\",\"content\":{\"__typename\":\"TimelineTimelineItem\",\"itemContent\":{\"tweet_results\":{\"result\":{\"legacy\":{\"full_text\":\"hi\"}}}}}}]}]}}}").view_of())
+    let (_, entries) = parse_detail(c)
+    assert entries.len() == 1
+    match entries[0] {
+        .Tweet(p) => assert p.id == "2137009320533406024",
+        .Unavailable(_) => assert false,
+    }
+}
+
+test "parse_detail entryId camelCase fallback" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"data\":{\"threaded_conversation_with_injections_v2\":{\"instructions\":[{\"entries\":[{\"entryId\":\"tweet-2137009320533406024\",\"content\":{\"__typename\":\"TimelineTimelineItem\",\"itemContent\":{\"tweet_results\":{\"result\":{\"legacy\":{\"full_text\":\"hi\"}}}}}}]}]}}}").view_of())
+    let (_, entries) = parse_detail(c)
+    assert entries.len() == 1
+    match entries[0] {
+        .Tweet(p) => assert p.id == "2137009320533406024",
+        .Unavailable(_) => assert false,
+    }
+}
+
+test "article_body entity_map list" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"content_state\":{\"blocks\":[{\"type\":\"unstyled\",\"text\":\"intro\"},{\"type\":\"atomic\",\"text\":\"\",\"entity_ranges\":[{\"key\":\"0\"}]}],\"entity_map\":[{\"key\":\"0\",\"value\":{\"data\":{\"markdown\":\"**bold**\"}}}]}}").view_of())
+    let body = article_body(c)
+    assert body.is_some()
+    let s = match body { .Some(v) => v, .None => "" }
+    assert s.contains("**bold**")
+    assert s.contains("intro")
+}
+
+test "article_body entity_map dict" {
+    let c = std.json.Cursor.new(std.bytes.of_str("{\"content_state\":{\"blocks\":[{\"type\":\"unstyled\",\"text\":\"intro\"},{\"type\":\"atomic\",\"text\":\"\",\"entity_ranges\":[{\"key\":\"0\"}]}],\"entity_map\":{\"0\":{\"data\":{\"markdown\":\"**bold**\"}}}}}").view_of())
+    let body = article_body(c)
+    assert body.is_some()
+    let s = match body { .Some(v) => v, .None => "" }
+    assert s.contains("**bold**")
+}
+
+test "code_point_slice pins code points" {
+    assert code_point_slice("😀 https://t.co/abc", 2, 21) == "https://t.co/abc"
+}
+
+test "shape_post article_uncompleted flag" {
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    assert shape_post(p.clone(), true).contains("\"article_uncompleted\":true")
+    let done = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .Some("full"), is_note: true, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    assert shape_post(done, true).contains("\"article_uncompleted\":false")
+}
+
+test "render marks media-only posts" {
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: true, article: .None }
+    let posts: Vec<Post> = Vec.new()
+    posts.push(p)
+    let t = Thread { start_id: "123", posts: posts, ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
+    assert render(t).contains("media-only post (video/GIF not supported)")
+}
