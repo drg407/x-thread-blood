@@ -70,7 +70,7 @@ pub struct Quote {
     full_text: Option<str>,
     links: Vec<Link>,
     media: Vec<Media>,
-    downloaded: Vec<str>,
+    downloaded: Vec<Option<str>>,
     favorite_count: Option<u64>,
     unavailable: Option<str>,
     visibility: Option<str>,
@@ -96,7 +96,7 @@ pub struct Post {
     parent: Option<str>,
     links: Vec<Link>,
     media: Vec<Media>,
-    downloaded: Vec<str>,
+    downloaded: Vec<Option<str>>,
     quotes: Vec<Quote>,
     visibility: Option<str>,
     empty_body: bool,
@@ -246,20 +246,30 @@ fn decode_numeric(ent: str) -> Option<u32> {
     if ent.starts_with("#x") || ent.starts_with("#X") {
         let hex_part = ent[2..].trim()
         let v: u32 = 0
+        let digits: u64 = 0
         for c in hex_part.chars() {
             let d: u32 = if c >= 48 && c <= 57 { let x: u32 = c; x - 48 } else if c >= 97 && c <= 102 { let x: u32 = c; x - 87 } else if c >= 65 && c <= 70 { let x: u32 = c; x - 55 } else { return .None }
+            if v > 268435455 { return .None }
             v = v * 16 + d
+            digits += 1
         }
+        if digits == 0 { return .None }
+        if v > 1114111 || (v >= 55296 && v <= 57343) { return .None }
         .Some(v)
     } else if ent.starts_with("#") {
         let v: u32 = 0
+        let digits: u64 = 0
         for c in ent[1..].trim().chars() {
             if c < 48 || c > 57 {
                 return .None
             }
             let d: u32 = c
+            if v > 429496729 { return .None }
             v = v * 10 + (d - 48)
+            digits += 1
         }
+        if digits == 0 { return .None }
+        if v > 1114111 || (v >= 55296 && v <= 57343) { return .None }
         .Some(v)
     } else {
         .None
@@ -307,7 +317,7 @@ pub fn code_point_slice(text: str, start: u64, end: u64) -> str {
 }
 
 pub fn flat(text: str) -> str {
-    text.replace("\n", " ")
+    text.replace("\n", " ").replace("\r", " ")
 }
 
 pub fn expand_links(text: str, links: Vec<Link>) -> str {
@@ -360,6 +370,9 @@ pub fn pad3(n: i64) -> str { if n < 10 { "00${n}" } else if n < 100 { "0${n}" } 
 pub fn pad4(n: i64) -> str { if n < 10 { "000${n}" } else if n < 100 { "00${n}" } else if n < 1000 { "0${n}" } else { std.text.show(n) } }
 
 pub fn format_created_at(ms: i64) -> str {
+    if ms < 0 {
+        return "?"
+    }
     let sec = ms / 1000
     let rem = ms % 1000
     let days = sec / 86400
@@ -707,7 +720,7 @@ fn media_of(obj: std.json.Cursor, index_texts: [str], move links: Vec<Link>) -> 
         if tco is .Some(tt) && url is .Some(uu) {
             links = add_link(move links, .Some(tt), .Some(uu))
         }
-        if str_field(m, "type") != .Some("photo") || media_url.is_none() {
+        if str_field(m, "type") != .Some("photo") || media_url.is_none() || !is_pbs_url(media_url.clone().unwrap_or("")) {
             continue
         }
         let info = obj_field(m, "original_info")
@@ -1318,9 +1331,12 @@ fn article_body(article: std.json.Cursor) -> Option<str> {
     let em_opt = get_field(cs, "entity_map")
     let parts: Vec<str> = Vec.new()
     let bi = blocks
+    let processed: u64 = 0
     loop {
         let nxt = try { bi.next_elem()? } catch { std.json.Bad { .. } => .None }
         let .Some(b) = nxt else { break }
+        if processed >= 1024 { break }
+        processed += 1
         if !is_obj(b) {
             continue
         }
@@ -1329,9 +1345,12 @@ fn article_body(article: std.json.Cursor) -> Option<str> {
         if btype == "atomic" {
             if arr_field(b, "entity_ranges") is .Some(ranges) {
                 let ri = ranges
+                let seen: u64 = 0
                 loop {
                     let nxt2 = try { ri.next_elem()? } catch { std.json.Bad { .. } => .None }
                     let .Some(rng) = nxt2 else { break }
+                    if seen >= 32 { break }
+                    seen += 1
                     if key_str(rng) is .Some(key) {
                         if em_opt is .Some(em) {
                             if entity_markdown(em, key) is .Some(md) {
@@ -1911,40 +1930,44 @@ fn render(t: Thread) -> str {
     if t.posts.is_empty() {
         return ""
     }
-    lines.push("[x-thread] @${t.posts[0].author} / ${t.posts.len()} posts / root=${t.posts[0].id} / start=${t.start_id}")
+    lines.push("[x-thread] @${flat(t.posts[0].author.clone())} / ${t.posts.len()} posts / root=${t.posts[0].id} / start=${t.start_id}")
     for i in 0..t.posts.len() {
         let p = t.posts[i]
         lines.push("")
         lines.push("${i + 1}. ${p.id} · ${qmark(p.created_at)}${fav_suffix(p)}")
         lines.push(flat(post_text(p.clone())))
-        for j in 0..p.downloaded.len() {
-            let m = p.media[j]
-            lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${p.downloaded[j]}")
+        for j in 0..p.media.len() {
+            if j < p.downloaded.len() && p.downloaded[j] is .Some(path) {
+                let m = p.media[j]
+                lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${path}")
+            }
         }
         if p.media_unsupported {            lines.push("  media-only post (video/GIF not supported)")
         }
-        if p.visibility is .Some(v) {            lines.push("visibility: ${v}")
+        if p.visibility is .Some(v) {            lines.push("visibility: ${flat(v)}")
         }
     }
     if !t.quoted.is_empty() {
         lines.push("")
         lines.push("[x-thread] quoted by the thread (${t.quoted.len()}):")
         for q in t.quoted {
-            lines.push("- ${q.id} · @${q.author} · quoted by ${q.quote_of}${fav_opt(q.favorite_count)}")
+            lines.push("- ${q.id} · @${flat(q.author.clone())} · quoted by ${q.quote_of}${fav_opt(q.favorite_count)}")
             let qq = q.clone()
             let qtext = expand_links(qq.full_text.unwrap_or(qq.text), qq.links)
             if !qtext.is_empty() {
                 lines.push("  ${flat(qtext)}")
             }
-            if q.unavailable is .Some(u) {                lines.push("  unavailable: ${u}")
+            if q.unavailable is .Some(u) {                lines.push("  unavailable: ${flat(u)}")
             } else if qtext.is_empty() {
                 lines.push("  unavailable: reason unknown")
             }
-            for j in 0..q.downloaded.len() {
-                let m = q.media[j]
-                lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${q.downloaded[j]}")
+            for j in 0..q.media.len() {
+                if j < q.downloaded.len() && q.downloaded[j] is .Some(path) {
+                    let m = q.media[j]
+                    lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${path}")
+                }
             }
-            if q.visibility is .Some(v) {                lines.push("  visibility: ${v}")
+            if q.visibility is .Some(v) {                lines.push("  visibility: ${flat(v)}")
             }
         }
     }
@@ -1952,7 +1975,7 @@ fn render(t: Thread) -> str {
         lines.push("")
         lines.push("[x-thread] start path between the start post and the root, by other authors (${t.ancestors.len()}):")
         for p in t.ancestors {
-            lines.push("- ${p.id} · @${p.author} · ${qmark(p.created_at)}${fav_suffix(p)} → ${dash(p.parent)}")
+            lines.push("- ${p.id} · @${flat(p.author.clone())} · ${qmark(p.created_at)}${fav_suffix(p)} → ${dash(p.parent)}")
             lines.push("  ${flat(post_text(p.clone()))}")
         }
     }
@@ -1960,7 +1983,7 @@ fn render(t: Thread) -> str {
         lines.push("")
         lines.push("[x-thread] replies by others (${t.replies.len()}):")
         for p in t.replies {
-            lines.push("- ${p.id} · @${p.author} · ${qmark(p.created_at)} → ${empty(p.parent)}")
+            lines.push("- ${p.id} · @${flat(p.author.clone())} · ${qmark(p.created_at)} → ${empty(p.parent)}")
             lines.push("  ${flat(post_text(p.clone()))}")
         }
     }
@@ -1972,7 +1995,7 @@ fn render(t: Thread) -> str {
         lines.push("")
         lines.push("[x-thread] notes:")
         for n in notes {
-            lines.push("- ${n}")
+            lines.push("- ${flat(n.clone())}")
         }
     }
     std.text.join(lines, "\n")
@@ -2035,15 +2058,18 @@ fn shape_post(p: Post, fav: bool) -> str {
     if p.visibility is .Some(v) {        b.push_str(",\"visibility\":")
         b.push_str(json_str(v))
     }
-    if !p.downloaded.is_empty() {
-        b.push_str(",\"media\":[")
-        for j in 0..p.downloaded.len() {
-            if j > 0 {
+    let media_first: bool = true
+    for j in 0..p.media.len() {
+        if j < p.downloaded.len() && p.downloaded[j] is .Some(path) {
+            let m = p.media[j]
+            if media_first {
+                b.push_str(",\"media\":[")
+                media_first = false
+            } else {
                 b.push_str(",")
             }
-            let m = p.media[j]
             b.push_str("{\"path\":")
-            b.push_str(json_str(p.downloaded[j]))
+            b.push_str(json_str(path))
             b.push_str(",\"url\":")
             b.push_str(json_str(m.url))
             b.push_str(",\"medium_url\":")
@@ -2054,6 +2080,8 @@ fn shape_post(p: Post, fav: bool) -> str {
             b.push_str(json_opt_u64(m.height))
             b.push_str("}")
         }
+    }
+    if !media_first {
         b.push_str("]")
     }
     b.push_str("}")
@@ -2077,6 +2105,32 @@ fn shape_quoted(move q: Quote) -> str {
     }
     if q.unavailable is .Some(u) {        b.push_str(",\"unavailable\":")
         b.push_str(json_str(u))
+    }
+    let media_first: bool = true
+    for j in 0..q.media.len() {
+        if j < q.downloaded.len() && q.downloaded[j] is .Some(path) {
+            let m = q.media[j]
+            if media_first {
+                b.push_str(",\"media\":[")
+                media_first = false
+            } else {
+                b.push_str(",")
+            }
+            b.push_str("{\"path\":")
+            b.push_str(json_str(path))
+            b.push_str(",\"url\":")
+            b.push_str(json_str(m.url))
+            b.push_str(",\"medium_url\":")
+            b.push_str(json_str(medium_url(m.url.clone())))
+            b.push_str(",\"width\":")
+            b.push_str(json_opt_u64(m.width))
+            b.push_str(",\"height\":")
+            b.push_str(json_opt_u64(m.height))
+            b.push_str("}")
+        }
+    }
+    if !media_first {
+        b.push_str("]")
     }
     b.push_str("}")
     bytes_to_str(b)
@@ -2123,6 +2177,9 @@ fn to_json(t: Thread) -> str {
         present.push(p.id.clone())
     }
     for p in t.ancestors {
+        present.push(p.id.clone())
+    }
+    for p in t.replies {
         present.push(p.id.clone())
     }
     let chain_ok = true
@@ -2225,6 +2282,44 @@ fn medium_url(url: str) -> str {
     }
 }
 
+// Egress allowlist for --media: only https://pbs.twimg.com, host matched
+// exactly (no subdomains, ports, or userinfo tricks).
+pub fn is_pbs_url(url: str) -> bool {
+    let rest = match strip_prefix(url, "https://") {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let host = try { rest[..rest.find("/")?].clone() } catch { std.NotFound { .. } => rest.clone() }
+    host == "pbs.twimg.com"
+}
+
+pub fn small_url(url: str) -> str {
+    if url.contains("?") {
+        "${url}&name=small"
+    } else {
+        "${url}?name=small"
+    }
+}
+
+pub fn mode_value(v: str) -> Option<bool> {
+    if v == "post" {
+        .Some(true)
+    } else if v == "thread" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn merge_incomplete(move t: Thread, notes: Vec<str>) -> Thread {
+    for n in notes {
+        if !t.incomplete.contains(n) {
+            t.incomplete.push(n.clone())
+        }
+    }
+    t
+}
+
 fn dim(v: Option<u64>) -> str {
     match v {
         .Some(n) => std.text.show(n),
@@ -2234,13 +2329,44 @@ fn dim(v: Option<u64>) -> str {
 
 fn media_base() -> str needs { std.sys.Env } {
     match std.sys.Env.var("HOME") {
-        .Some(h) => "${h}/x-thread-media",
-        .None => "x-thread-media",
+        .Some(h) if !h.is_empty() && h.starts_with("/") => "${h}/x-thread-media",
+        _ => "x-thread-media",
     }
 }
 
+// True when `p` currently stands as a symlink (lstat semantics).
+fn is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    if !try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => return false } {
+        return false
+    }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch { std.sys.IoError { .. } => return true }
+    st is .Some(s) && s.kind == .Symlink
+}
+
+fn parent_dir(p: str) -> Option<str> {
+    let last = try { p.rfind("/")? } catch { std.NotFound { .. } => return .None }
+    .Some(p[..last].clone())
+}
+
+// Symlink-safe write: refuse if the output path, its directory, or the
+// directory's parent is a preexisting symlink. Closes the predictable-
+// path redirect; a race between check and write is out of scope.
+fn safe_write(dir: str, path: str, body: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if is_symlink(path) || is_symlink(dir) {
+        return false
+    }
+    if parent_dir(dir) is .Some(base) && is_symlink(base) {
+        return false
+    }
+    try { std.sys.Fs.make_dir_all(dir.clone())?; std.sys.Fs.write(path.clone(), body)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 fn download_one(move b: Builder, m: Media, dir: str, index: u64) -> (Builder, Option<str>) needs { http.Client, std.sys.Fs } {
-    let resp = match do_http("GET", m.url.clone(), [("user-agent", USER_AGENT)]) {
+    if !is_pbs_url(m.url) {
+        b.add_note("media download refused for non-pbs host: ${m.url}")
+        return (b, .None)
+    }
+    let resp = match do_http("GET", small_url(m.url.clone()), [("user-agent", USER_AGENT)]) {
         .Ok(r) => r,
         .Err(e) => {
             b.add_note("media download failed for ${m.url}: ${e.detail.unwrap_or(e.kind.clone())}")
@@ -2252,8 +2378,7 @@ fn download_one(move b: Builder, m: Media, dir: str, index: u64) -> (Builder, Op
         return (b, .None)
     }
     let path = "${dir}/${index}-small.${media_ext(m.url.clone())}"
-    let ok = try { std.sys.Fs.make_dir_all(dir.clone())?; std.sys.Fs.write(path.clone(), resp.body)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok {
+    if !safe_write(dir.clone(), path.clone(), resp.body) {
         b.add_note("media write failed: ${path}")
         return (b, .None)
     }
@@ -2266,12 +2391,10 @@ fn download_post_media(move b: Builder, move p: Post, mut count: u64) -> (Builde
         if count >= MEDIA_CAP {
             break
         }
+        count += 1
         let (b2, got) = download_one(move b, p.media[i].clone(), dir.clone(), i + 1)
         b = b2
-        if got is .Some(path) {
-            p.downloaded.push(path)
-            count += 1
-        }
+        p.downloaded.push(got)
     }
     (b, p, count)
 }
@@ -2282,12 +2405,10 @@ fn download_quote_media(move b: Builder, move q: Quote, mut count: u64) -> (Buil
         if count >= MEDIA_CAP {
             break
         }
+        count += 1
         let (b2, got) = download_one(move b, q.media[i].clone(), dir.clone(), i + 1)
         b = b2
-        if got is .Some(path) {
-            q.downloaded.push(path)
-            count += 1
-        }
+        q.downloaded.push(got)
     }
     (b, q, count)
 }
@@ -2307,8 +2428,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll,
         } else if a == "--media" {
             media_flag = true
         } else if a == "--mode" && i + 1 < args.len() {
-            if args[i + 1] == "post" {
-                mode_post = true
+            match mode_value(args[i + 1]) {
+                .Some(v) => mode_post = v,
+                .None => {
+                    std.sys.Stdio.eprintln("error: unknown --mode value: ${args[i + 1]} (expected thread|post)")
+                    std.sys.Process.exit(2)
+                }
             }
             i += 1
         } else if a.starts_with("--") {
@@ -2376,9 +2501,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll,
                     let (b2, pp2, _) = download_post_media(move builder, pp, mut 0)
                     builder = b2
                     pp = pp2
-                    for j in 0..pp.downloaded.len() {
-                        let m = pp.media[j]
-                        std.sys.Stdio.eprintln("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${pp.downloaded[j]}")
+                    for j in 0..pp.media.len() {
+                        if j < pp.downloaded.len() && pp.downloaded[j] is .Some(path) {
+                            let m = pp.media[j]
+                            std.sys.Stdio.eprintln("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${path}")
+                        }
                     }
                 }
                 if pp.media_unsupported {
@@ -2387,7 +2514,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll,
                 if as_json {
                     std.sys.Stdio.write_out("{\"posts\":[${shape_post(pp, true)}]}\n")?
                 } else {
-                    std.sys.Stdio.write_out("[x-thread] @${pp.author} / 1 post / start=${start_id}\n\n1. ${pp.id} · ${qmark(pp.created_at)}${fav_suffix(pp)}\n${post_text(pp.clone())}\n")?
+                    std.sys.Stdio.write_out("[x-thread] @${flat(pp.author.clone())} / 1 post / start=${start_id}\n\n1. ${pp.id} · ${qmark(pp.created_at)}${fav_suffix(pp)}\n${flat(post_text(pp.clone()))}\n")?
                     if pp.is_article && pp.full_text.is_none() {
                         if article_error is .Some(d) {
                             std.sys.Stdio.write_out("\n[x-thread] article post: full text could not be fetched (${d}), so the text above may be truncated.\n")?
@@ -2429,6 +2556,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll,
                     t.quoted[i] = q2
                     count = c2
                 }
+                t = merge_incomplete(move t, b_out.incomplete.clone())
             }
             if as_json {
                 std.sys.Stdio.write_out(to_json(t))?
@@ -2587,7 +2715,7 @@ test "media_ext from url" {
 }
 
 test "shape_post media array" {
-    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: [Media { url: "https://pbs.twimg.com/x.jpg", width: .Some(640), height: .Some(480) }], downloaded: ["/home/u/x-thread-media/123/1-small.jpg"], quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: [Media { url: "https://pbs.twimg.com/x.jpg", width: .Some(640), height: .Some(480) }], downloaded: [.Some("/home/u/x-thread-media/123/1-small.jpg")], quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
     let s = shape_post(p, true)
     assert s.contains("\"media\":[{\"path\":\"/home/u/x-thread-media/123/1-small.jpg\",\"url\":\"https://pbs.twimg.com/x.jpg\",\"medium_url\":\"https://pbs.twimg.com/x.jpg?name=medium\",\"width\":640,\"height\":480}]")
 }
@@ -2606,4 +2734,113 @@ test "article_body splices code entities with numeric keys" {
     assert body.contains("intro")
     assert body.contains("```shell")
     assert body.contains("/run-skill-generator")
+}
+
+test "is_pbs_url allowlist" {
+    assert is_pbs_url("https://pbs.twimg.com/media/abc.png")
+    assert !is_pbs_url("http://pbs.twimg.com/media/abc.png")
+    assert !is_pbs_url("https://evil.com/media/abc.png")
+    assert !is_pbs_url("https://pbs.twimg.com.evil.com/x.png")
+    assert !is_pbs_url("https://pbs.twimg.com@evil.com/x.png")
+    assert !is_pbs_url("https://pbs.twimg.com:443/x.png")
+    assert !is_pbs_url("")
+    assert !is_pbs_url("pbs.twimg.com/x.png")
+}
+
+test "small_url appends name=small" {
+    assert small_url("https://pbs.twimg.com/media/x.png") == "https://pbs.twimg.com/media/x.png?name=small"
+    assert small_url("https://pbs.twimg.com/media/x.png?foo=1") == "https://pbs.twimg.com/media/x.png?foo=1&name=small"
+}
+
+test "decode_numeric rejects invalid code points" {
+    assert decode_numeric("#65") == .Some(65)
+    assert decode_numeric("#x41") == .Some(65)
+    assert decode_numeric("#xD800").is_none()
+    assert decode_numeric("#xDFFF").is_none()
+    assert decode_numeric("#x110000").is_none()
+    assert decode_numeric("#").is_none()
+    assert decode_numeric("#x").is_none()
+    assert decode_numeric("#99999999999").is_none()
+    assert decode_numeric("#xFFFFFFFFF").is_none()
+    assert decode_entities("a&#xD800;b") == "a&#xD800;b"
+    assert decode_entities("a&#x41;b") == "aAb"
+}
+
+test "flat strips carriage returns" {
+    assert flat("a\rb\nc") == "a b c"
+    assert flat("plain") == "plain"
+}
+
+test "format_created_at negative guard" {
+    assert format_created_at(-1) == "?"
+    assert format_created_at(1769489700000) == "2026-01-27T04:55:00.000Z"
+}
+
+test "mode_value parsing" {
+    assert mode_value("post") == .Some(true)
+    assert mode_value("thread") == .Some(false)
+    assert mode_value("invalid") == .None
+    assert mode_value("") == .None
+}
+
+test "merge_incomplete dedups and appends" {
+    let t = Thread { start_id: "1", posts: Vec.new(), ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: ["a"], uncompleted_longform: 0 }
+    let notes: Vec<str> = ["a", "b"]
+    t = merge_incomplete(t, notes)
+    assert t.incomplete.len() == 2
+    assert t.incomplete[1] == "b"
+}
+
+test "render pairs downloaded paths by media index" {
+    let m0 = Media { url: "https://pbs.twimg.com/0.png", width: .Some(100), height: .Some(50) }
+    let m1 = Media { url: "https://pbs.twimg.com/1.png", width: .Some(200), height: .Some(100) }
+    let p = Post { id: "1", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "hi", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: [m0, m1], downloaded: [.None, .Some("/x/2-small.png")], quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let t = Thread { start_id: "1", posts: [p], ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
+    let out = render(t)
+    assert out.contains("200x100 -> /x/2-small.png")
+    assert !out.contains("100x50")
+}
+
+test "shape_quoted emits media array" {
+    let m = Media { url: "https://pbs.twimg.com/q.png", width: .Some(640), height: .Some(360) }
+    let q = Quote { id: "9", author: "a", text: "quoted", full_text: .None, links: Vec.new(), media: [m], downloaded: [.Some("/x/1-small.png")], favorite_count: .Some(7), unavailable: .None, visibility: .None, empty_body: false, is_note: false, article: .None, quote_of: "1" }
+    let out = shape_quoted(q)
+    assert out.contains("\"media\":[")
+    assert out.contains("/x/1-small.png")
+    assert out.contains("640")
+}
+
+test "to_json chain_ok counts replies as present parents" {
+    let parent = Post { id: "7", author: "other", created_at: .None, favorite_count: .None, reply_count: .None, text: "reply", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .Some("1"), links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let root = Post { id: "1", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "root", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let child = Post { id: "2", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "child", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .Some("7"), links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let t = Thread { start_id: "1", posts: [root, child], ancestors: Vec.new(), replies: [parent], quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
+    assert to_json(t).contains("\"chain_ok\":true")
+}
+
+test "media_of rejects non-pbs photo urls" {
+    let evil = std.json.Cursor.new(std.bytes.of_str("{\"media_entities2\":[{\"type\":\"photo\",\"media_url_https\":\"https://evil.com/x.png\",\"expanded_url\":\"https://x.com/i/status/1/photo/1\"}]}").view_of())
+    let (out_evil, _, _) = media_of(evil, [], Vec.new())
+    assert out_evil.is_empty()
+    let good = std.json.Cursor.new(std.bytes.of_str("{\"media_entities2\":[{\"type\":\"photo\",\"media_url_https\":\"https://pbs.twimg.com/media/x.png\",\"expanded_url\":\"https://x.com/i/status/1/photo/1\"}]}").view_of())
+    let (out_good, _, _) = media_of(good, [], Vec.new())
+    assert out_good.len() == 1
+    assert out_good[0].url == "https://pbs.twimg.com/media/x.png"
+}
+
+test "article_body caps block count" {
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"content_state\":{\"blocks\":[")
+    let i: u64 = 0
+    while i < 1026 {
+        if i > 0 {
+            json.push_str(",")
+        }
+        json.push_str("{\"type\":\"unstyled\",\"text\":\"block${i}\"}")
+        i += 1
+    }
+    json.push_str("],\"entity_map\":[]}}")
+    let body = article_body(std.json.Cursor.new(json.view_of())).unwrap_or("")
+    assert body.contains("block0")
+    assert !body.contains("block1025")
 }

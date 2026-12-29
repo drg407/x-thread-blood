@@ -6,7 +6,7 @@ Blood port of `nyanshiba/muse-tan`'s `x_thread.py` (MIT, pinned commit
 Reads public X posts, threads, replies, quotes, and Articles via the
 unauthenticated X Web GraphQL (guest token + `TweetResultByRestId` /
 `TweetDetail` / `ArticleByTweetId`). No browser, no account, no API key,
-no cookies. Egress is limited to `x.com` and `api.twitter.com`.
+no cookies. Egress is limited to `x.com`, `api.twitter.com`, and (with `--media` only) `https://pbs.twimg.com` — media URLs are allowlist-checked before any fetch.
 
 ## Use
 
