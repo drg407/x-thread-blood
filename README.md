@@ -11,8 +11,12 @@ no cookies. Egress is limited to `x.com` and `api.twitter.com`.
 ## Use
 
 ```
-blood run -- <status URL or post ID> [--json] [--mode thread|post]
+blood run -- <status URL or post ID> [--json] [--mode thread|post] [--media]
 ```
+
+`--media` downloads photo attachments (small variant, cap 20 per run) to
+`~/x-thread-media/<post id>/` and lists them as `[media] photo <w>x<h> -> <path>`
+lines in the digest (and a `media` array in `--json`).
 
 Exit codes: 0 ok, 2 bad usage/URL, 3 start post unavailable.
 
@@ -40,5 +44,6 @@ From the 2026-12-29 advisor review (`pr-reviews/muse-tan-review-20261229-1601.md
   headers. Counts fall back from `counts` to `legacy`; GraphQL `errors`
   alongside `data` are preserved as `[x-thread] notes:` diagnostics.
 
-Deferred from v1: `--media` downloads, `--direct-network` (DoH), queryId
-auto-refresh (embedded query IDs, fail clearly on 404/422).
+Deferred (see BACKLOG.md): `--direct-network` (DoH), queryId auto-refresh
+(embedded query IDs, fail clearly on 404/422), and live fixture capture for
+quotes/Articles.
