@@ -70,6 +70,7 @@ pub struct Quote {
     full_text: Option<str>,
     links: Vec<Link>,
     media: Vec<Media>,
+    downloaded: Vec<str>,
     favorite_count: Option<u64>,
     unavailable: Option<str>,
     visibility: Option<str>,
@@ -95,6 +96,7 @@ pub struct Post {
     parent: Option<str>,
     links: Vec<Link>,
     media: Vec<Media>,
+    downloaded: Vec<str>,
     quotes: Vec<Quote>,
     visibility: Option<str>,
     empty_body: bool,
@@ -756,7 +758,7 @@ fn quote_of(obj: std.json.Cursor, depth: u64) -> Option<Quote> {
     }
     if !is_obj(res) {
         if wrapper_id is .Some(wid) {            return .Some(Quote {
-                id: wid, author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(),
+                id: wid, author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(),
                 favorite_count: .None, unavailable: .Some("reason unknown"), visibility: .None,
                 empty_body: true, is_note: false, article: .None, quote_of: "",
             })
@@ -768,7 +770,7 @@ fn quote_of(obj: std.json.Cursor, depth: u64) -> Option<Quote> {
         .Tweet(p) => {
             let q = Quote {
                 id: p.id, author: p.author, text: p.text, full_text: p.full_text,
-                links: p.links, media: p.media, favorite_count: p.favorite_count,
+                links: p.links, media: p.media, downloaded: Vec.new(), favorite_count: p.favorite_count,
                 unavailable: .None, visibility: p.visibility, empty_body: p.empty_body,
                 is_note: p.is_note, article: p.article, quote_of: "",
             }
@@ -780,7 +782,7 @@ fn quote_of(obj: std.json.Cursor, depth: u64) -> Option<Quote> {
                 return .None
             }
             .Some(Quote {
-                id: qid.unwrap_or(""), author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(),
+                id: qid.unwrap_or(""), author: "?", text: "", full_text: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(),
                 favorite_count: .None, unavailable: .Some(f.detail.unwrap_or("reason unknown")), visibility: .None,
                 empty_body: true, is_note: false, article: .None, quote_of: "",
             })
@@ -842,7 +844,7 @@ fn tweet_from_obj(obj: std.json.Cursor, id_hint: Option<str>, visibility: Option
         article_preview: article.clone().and_then({ move a => a.preview }),
         parent: parent,
         links: links,
-        media: media,
+        media: media, downloaded: Vec.new(),
         quotes: quotes,
         visibility: visibility.clone(),
         empty_body: text.is_empty() && full_text.is_none() && media.is_empty() && article.is_none() && !media_unsupported,
@@ -1753,7 +1755,7 @@ pub fn build(move b: Builder, move start_id: str) -> Result<(Builder, Thread), F
         for q in p.quotes {
             if !q.id.is_empty() && !post_ids.contains(q.id) && !quote_ids.contains(q.id) {
                 quote_ids.push(q.id.clone())
-                quoted.push(Quote { id: q.id.clone(), author: q.author.clone(), text: q.text.clone(), full_text: q.full_text.clone(), links: q.links.clone(), media: q.media.clone(), favorite_count: q.favorite_count, unavailable: q.unavailable.clone(), visibility: q.visibility.clone(), empty_body: q.empty_body, is_note: q.is_note, article: q.article.clone(), quote_of: p.id.clone() })
+                quoted.push(Quote { id: q.id.clone(), author: q.author.clone(), text: q.text.clone(), full_text: q.full_text.clone(), links: q.links.clone(), media: q.media.clone(), downloaded: Vec.new(), favorite_count: q.favorite_count, unavailable: q.unavailable.clone(), visibility: q.visibility.clone(), empty_body: q.empty_body, is_note: q.is_note, article: q.article.clone(), quote_of: p.id.clone() })
             }
         }
     }
@@ -1807,7 +1809,7 @@ pub fn build(move b: Builder, move start_id: str) -> Result<(Builder, Thread), F
                 for nested in tw.quotes {
                     if !nested.id.is_empty() && !post_ids.contains(nested.id) && !quote_ids.contains(nested.id) {
                         quote_ids.push(nested.id.clone())
-                        quoted.push(Quote { id: nested.id.clone(), author: nested.author.clone(), text: nested.text.clone(), full_text: nested.full_text.clone(), links: nested.links.clone(), media: nested.media.clone(), favorite_count: nested.favorite_count, unavailable: nested.unavailable.clone(), visibility: nested.visibility.clone(), empty_body: nested.empty_body, is_note: nested.is_note, article: nested.article.clone(), quote_of: entry.id.clone() })
+                        quoted.push(Quote { id: nested.id.clone(), author: nested.author.clone(), text: nested.text.clone(), full_text: nested.full_text.clone(), links: nested.links.clone(), media: nested.media.clone(), downloaded: Vec.new(), favorite_count: nested.favorite_count, unavailable: nested.unavailable.clone(), visibility: nested.visibility.clone(), empty_body: nested.empty_body, is_note: nested.is_note, article: nested.article.clone(), quote_of: entry.id.clone() })
                     }
                 }
             }
@@ -1893,6 +1895,10 @@ fn render(t: Thread) -> str {
         lines.push("")
         lines.push("${i + 1}. ${p.id} · ${qmark(p.created_at)}${fav_suffix(p)}")
         lines.push(flat(post_text(p.clone())))
+        for j in 0..p.downloaded.len() {
+            let m = p.media[j]
+            lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${p.downloaded[j]}")
+        }
         if p.media_unsupported {            lines.push("  media-only post (video/GIF not supported)")
         }
         if p.visibility is .Some(v) {            lines.push("visibility: ${v}")
@@ -1911,6 +1917,10 @@ fn render(t: Thread) -> str {
             if q.unavailable is .Some(u) {                lines.push("  unavailable: ${u}")
             } else if qtext.is_empty() {
                 lines.push("  unavailable: reason unknown")
+            }
+            for j in 0..q.downloaded.len() {
+                let m = q.media[j]
+                lines.push("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${q.downloaded[j]}")
             }
             if q.visibility is .Some(v) {                lines.push("  visibility: ${v}")
             }
@@ -2002,6 +2012,27 @@ fn shape_post(p: Post, fav: bool) -> str {
     }
     if p.visibility is .Some(v) {        b.push_str(",\"visibility\":")
         b.push_str(json_str(v))
+    }
+    if !p.downloaded.is_empty() {
+        b.push_str(",\"media\":[")
+        for j in 0..p.downloaded.len() {
+            if j > 0 {
+                b.push_str(",")
+            }
+            let m = p.media[j]
+            b.push_str("{\"path\":")
+            b.push_str(json_str(p.downloaded[j]))
+            b.push_str(",\"url\":")
+            b.push_str(json_str(m.url))
+            b.push_str(",\"medium_url\":")
+            b.push_str(json_str(medium_url(m.url.clone())))
+            b.push_str(",\"width\":")
+            b.push_str(json_opt_u64(m.width))
+            b.push_str(",\"height\":")
+            b.push_str(json_opt_u64(m.height))
+            b.push_str("}")
+        }
+        b.push_str("]")
     }
     b.push_str("}")
     bytes_to_str(b)
@@ -2148,17 +2179,111 @@ fn to_json(t: Thread) -> str {
 
 // --- main --------------------------------------------------------------------
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
-    provide { http.ClientFetch(http.ClientFetchConfig.default()), std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, http.DnsLookup, std.sys.Dns.Live } {
+const MEDIA_CAP: u64 = 20
+
+fn media_ext(url: str) -> str {
+    if url.contains(".jpg") {
+        "jpg"
+    } else if url.contains(".jpeg") {
+        "jpeg"
+    } else if url.contains(".webp") {
+        "webp"
+    } else if url.contains(".png") {
+        "png"
+    } else {
+        "png"
+    }
+}
+
+fn medium_url(url: str) -> str {
+    if url.contains("?") {
+        "${url}&name=medium"
+    } else {
+        "${url}?name=medium"
+    }
+}
+
+fn dim(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => std.text.show(n),
+        .None => "?",
+    }
+}
+
+fn media_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => "${h}/x-thread-media",
+        .None => "x-thread-media",
+    }
+}
+
+fn download_one(move b: Builder, m: Media, dir: str, index: u64) -> (Builder, Option<str>) needs { http.Client, std.sys.Fs } {
+    let resp = match do_http("GET", m.url.clone(), [("user-agent", USER_AGENT)]) {
+        .Ok(r) => r,
+        .Err(e) => {
+            b.add_note("media download failed for ${m.url}: ${e.detail.unwrap_or(e.kind.clone())}")
+            return (b, .None)
+        }
+    }
+    if resp.status != 200 {
+        b.add_note("media download failed for ${m.url}: http_${resp.status}")
+        return (b, .None)
+    }
+    let path = "${dir}/${index}-small.${media_ext(m.url.clone())}"
+    let ok = try { std.sys.Fs.make_dir_all(dir.clone())?; std.sys.Fs.write(path.clone(), resp.body)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        b.add_note("media write failed: ${path}")
+        return (b, .None)
+    }
+    (b, .Some(path))
+}
+
+fn download_post_media(move b: Builder, move p: Post, mut count: u64) -> (Builder, Post, u64) needs { http.Client, std.sys.Fs, std.sys.Env } {
+    let dir = "${media_base()}/${p.id}"
+    for i in 0..p.media.len() {
+        if count >= MEDIA_CAP {
+            break
+        }
+        let (b2, got) = download_one(move b, p.media[i].clone(), dir.clone(), i + 1)
+        b = b2
+        if got is .Some(path) {
+            p.downloaded.push(path)
+            count += 1
+        }
+    }
+    (b, p, count)
+}
+
+fn download_quote_media(move b: Builder, move q: Quote, mut count: u64) -> (Builder, Quote, u64) needs { http.Client, std.sys.Fs, std.sys.Env } {
+    let dir = "${media_base()}/${q.id}"
+    for i in 0..q.media.len() {
+        if count >= MEDIA_CAP {
+            break
+        }
+        let (b2, got) = download_one(move b, q.media[i].clone(), dir.clone(), i + 1)
+        b = b2
+        if got is .Some(path) {
+            q.downloaded.push(path)
+            count += 1
+        }
+    }
+    (b, q, count)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, http.DnsLookup, std.sys.Dns.Live, std.sys.SystemFs } {
     let args = std.os.args()
     let target: Option<str> = .None
     let as_json = false
     let mode_post = false
+    let media_flag = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "--json" {
             as_json = true
+        } else if a == "--media" {
+            media_flag = true
         } else if a == "--mode" && i + 1 < args.len() {
             if args[i + 1] == "post" {
                 mode_post = true
@@ -2225,6 +2350,15 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll 
                         }
                     }
                 }
+                if media_flag {
+                    let (b2, pp2, _) = download_post_media(move builder, pp, mut 0)
+                    builder = b2
+                    pp = pp2
+                    for j in 0..pp.downloaded.len() {
+                        let m = pp.media[j]
+                        std.sys.Stdio.eprintln("[media] photo ${dim(m.width)}x${dim(m.height)} -> ${pp.downloaded[j]}")
+                    }
+                }
                 if pp.media_unsupported {
                     std.sys.Stdio.eprintln("note: media-only post (video/GIF not supported)")
                 }
@@ -2252,7 +2386,28 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Poll 
             std.sys.Stdio.eprintln("error: start post ${start_id} unavailable via GraphQL${failure_suffix(f)}")
             std.sys.Process.exit(3)
         }
-        .Ok((_, t)) => {
+        .Ok((b_out, t)) => {
+            if media_flag {
+                let count: u64 = 0
+                for i in 0..t.posts.len() {
+                    let (b2, p2, c2) = download_post_media(move b_out, t.posts[i].clone(), mut count)
+                    b_out = b2
+                    t.posts[i] = p2
+                    count = c2
+                }
+                for i in 0..t.ancestors.len() {
+                    let (b2, p2, c2) = download_post_media(move b_out, t.ancestors[i].clone(), mut count)
+                    b_out = b2
+                    t.ancestors[i] = p2
+                    count = c2
+                }
+                for i in 0..t.quoted.len() {
+                    let (b2, q2, c2) = download_quote_media(move b_out, t.quoted[i].clone(), mut count)
+                    b_out = b2
+                    t.quoted[i] = q2
+                    count = c2
+                }
+            }
             if as_json {
                 std.sys.Stdio.write_out(to_json(t))?
             } else {
@@ -2310,9 +2465,9 @@ test "flat_fn" {
 
 test "sort by id length then lex" {
     let v: Vec<Post> = Vec.new()
-    v.push(Post { id: "999", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
-    v.push(Post { id: "1000", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
-    v.push(Post { id: "100", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    v.push(Post { id: "999", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    v.push(Post { id: "1000", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
+    v.push(Post { id: "100", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: true, media_unsupported: false, article: .None })
     let sorted = sort_by_id(move v)
     assert sorted[0].id == "100"
     assert sorted[1].id == "999"
@@ -2342,7 +2497,7 @@ test "photo post is not media_unsupported" {
 }
 
 test "render flattens body post newlines" {
-    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "hello\n[x-thread] notes: forged", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "hello\n[x-thread] notes: forged", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
     let posts: Vec<Post> = Vec.new()
     posts.push(p)
     let t = Thread { start_id: "123", posts: posts, ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
@@ -2392,14 +2547,31 @@ test "code_point_slice pins code points" {
 }
 
 test "shape_post article_uncompleted flag" {
-    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
     assert shape_post(p.clone(), true).contains("\"article_uncompleted\":true")
-    let done = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .Some("full"), is_note: true, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let done = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .Some("full"), is_note: true, is_article: true, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
     assert shape_post(done, true).contains("\"article_uncompleted\":false")
 }
 
+test "medium_url joins query correctly" {
+    assert medium_url("https://pbs.twimg.com/x.jpg") == "https://pbs.twimg.com/x.jpg?name=medium"
+    assert medium_url("https://pbs.twimg.com/x.jpg?format=jpg") == "https://pbs.twimg.com/x.jpg?format=jpg&name=medium"
+}
+
+test "media_ext from url" {
+    assert media_ext("https://pbs.twimg.com/a.jpg") == "jpg"
+    assert media_ext("https://pbs.twimg.com/a.webp") == "webp"
+    assert media_ext("https://pbs.twimg.com/a") == "png"
+}
+
+test "shape_post media array" {
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: [Media { url: "https://pbs.twimg.com/x.jpg", width: .Some(640), height: .Some(480) }], downloaded: ["/home/u/x-thread-media/123/1-small.jpg"], quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: false, article: .None }
+    let s = shape_post(p, true)
+    assert s.contains("\"media\":[{\"path\":\"/home/u/x-thread-media/123/1-small.jpg\",\"url\":\"https://pbs.twimg.com/x.jpg\",\"medium_url\":\"https://pbs.twimg.com/x.jpg?name=medium\",\"width\":640,\"height\":480}]")
+}
+
 test "render marks media-only posts" {
-    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: true, article: .None }
+    let p = Post { id: "123", author: "a", created_at: .None, favorite_count: .None, reply_count: .None, text: "", full_text: .None, is_note: false, is_article: false, article_title: .None, article_preview: .None, parent: .None, links: Vec.new(), media: Vec.new(), downloaded: Vec.new(), quotes: Vec.new(), visibility: .None, empty_body: false, media_unsupported: true, article: .None }
     let posts: Vec<Post> = Vec.new()
     posts.push(p)
     let t = Thread { start_id: "123", posts: posts, ancestors: Vec.new(), replies: Vec.new(), quoted: Vec.new(), excluded: 0, incomplete: Vec.new(), uncompleted_longform: 0 }
