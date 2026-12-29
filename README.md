@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" width="1280" alt="Crimson stream of code flowing through a terminal window">
+</p>
+
 # x-thread-blood
 
 Blood port of `nyanshiba/muse-tan`'s `x_thread.py` (MIT, pinned commit
